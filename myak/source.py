@@ -13,8 +13,9 @@ SOURCE_CLI_DEFAULT = "cli"
 SOURCE_ENV = "MYAK_SOURCE"
 SOURCE_MAX_LEN = 32
 
-# MCP クライアント名 -> 保存する source (Claude Desktop は "claude-ai" で名乗る)
-_CLIENT_ALIASES = {"claude-ai": "claude-desktop"}
+# MCP クライアント名 -> 保存する source
+#   Claude Desktop は "claude-ai"、Codex (CLI 0.177.4 で実測) は "codex-mcp-client" と名乗る
+_CLIENT_ALIASES = {"claude-ai": "claude-desktop", "codex-mcp-client": "codex"}
 
 
 class InvalidSource(ValueError):
