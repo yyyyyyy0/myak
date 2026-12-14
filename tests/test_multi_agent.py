@@ -100,6 +100,9 @@ def test_validate_source_lowercases():
     "name,expected",
     [
         ("claude-ai", "claude-desktop"),
+        ("codex-mcp-client", "codex"),
+        ("Codex-MCP-Client", "codex"),
+        ("codex", "codex"),
         ("Claude Code", "claude-code-mcp"),
         ("claude-code", "claude-code-mcp"),
         ("My Client!", "my-client-"),
@@ -189,6 +192,7 @@ def _mcp_save(client_name, args):
     "client,expected",
     [
         ("claude-ai", "claude-desktop"),
+        ("codex-mcp-client", "codex"),
         ("claude-code", "claude-code-mcp"),
         ("Zed Editor", "zed-editor"),
     ],
@@ -207,6 +211,18 @@ def test_mcp_save_explicit_source_wins_and_reserved_rejected(mem):
         "claude-ai", {"content": "remember the other platypus note", "source": "claude-code"}
     )
     assert bad.is_error and "reserved" in bad.content[0].text
+
+
+def test_codex_save_without_source_is_searchable_as_codex(mem):
+    """Issue #16: Codex は clientInfo.name を "codex-mcp-client" と名乗る (CLI 0.177.4 で実測)。"""
+    res = _mcp_save("codex-mcp-client", {"content": "the heliotrope lantern hangs over quay 47"})
+    assert not res.is_error
+    assert [r[1] for r in db_rows(mem)] == ["codex"]
+    hit = mcp_server.myak_search("heliotrope lantern quay", source="codex")
+    assert "hangs over quay 47" in hit  # 見出しには検索語が出るので、本文だけにある語で確かめる
+    for other in ("codex-mcp-client", "claude-desktop", "claude-code", "mcp"):
+        miss = mcp_server.myak_search("heliotrope lantern quay", source=other)
+        assert "hangs over" not in miss
 
 
 @pytest.mark.parametrize("ctx", [None, object()])
