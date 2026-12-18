@@ -236,7 +236,7 @@ myak は PyPI にはないため、extra はクローンから（または git �
 # from your clone (replaces an existing install)
 uv tool install '.[vec]' --python 3.12 --force
 # or straight from GitHub, pinned to a release
-uv tool install 'myak[vec] @ git+https://github.com/yyyyyyy0/myak.git@v0.3.0' --python 3.12 --force
+uv tool install 'myak[vec] @ git+https://github.com/yyyyyyy0/myak.git@v0.4.0' --python 3.12 --force
 myak embed
 ```
 
