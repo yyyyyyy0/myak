@@ -22,8 +22,8 @@ WRAPPER_TAGS = (
     "USER_SETTINGS_CHANGE",
     "t3_context",
 )
-# 本文を包むタグ (小文字を先に試す)
-REQUEST_TAGS = ("user_request", "USER_REQUEST")
+# 本文を包むタグ (外側の USER_REQUEST を剥がしてから内側の user_request を剥がす)
+REQUEST_TAGS = ("USER_REQUEST", "user_request")
 
 
 def resolve_transcript_path(path):
@@ -37,7 +37,11 @@ def resolve_transcript_path(path):
 
 
 def infer_session_id(path):
-    """brain/<conversation-id>/.system_generated/logs/<file> なら conversation-id、他は stem。"""
+    """brain/<conversation-id>/.system_generated/logs/<file> なら conversation-id を返す。
+
+    上記以外のパスでは、汎用名 (transcript.jsonl / transcript_full.jsonl) は別会話との
+    衝突を防ぐため None を返し、それ以外の固有ファイル名のみ stem を返す。
+    """
     path = Path(path)
     parts = path.parts
     if (
@@ -48,59 +52,90 @@ def infer_session_id(path):
         and parts[-4]
     ):
         return parts[-4]
+    if path.name in (TRANSCRIPT_NAME, FULL_TRANSCRIPT_NAME):
+        return None
     return path.stem
 
 
-def _extract_inner(text, tag):
-    """<tag>...</tag> の内側を返す。タグが無ければ None。"""
+def _extract_leading_inner(text, tag):
+    """先頭 (空白を除く) が <tag> で始まり </tag> で閉じるなら内側を返す。無ければ None。"""
+    stripped = text.lstrip()
     open_tag = f"<{tag}>"
     close_tag = f"</{tag}>"
-    start = text.find(open_tag)
-    if start < 0:
+    if not stripped.startswith(open_tag):
         return None
-    start += len(open_tag)
-    end = text.find(close_tag, start)
-    if end < 0:
+    start = len(open_tag)
+    end = stripped.rfind(close_tag)
+    if end < start:
         return None
-    return text[start:end]
+    return stripped[start:end]
 
 
-def _strip_wrapper(text, tag):
-    """<tag ...>...</tag> を線形時間で除去する。閉じタグが無ければ開きタグから末尾までを捨てる。"""
+def _find_open_tag(text, tag, pos):
+    """pos 以降で <tag> または <tag ...> の (start, gt_pos) を返す。無ければ (-1, -1)。"""
     open_prefix = f"<{tag}"
-    close_tag = f"</{tag}>"
-    parts = []
-    pos = 0
+    prefix_len = len(open_prefix)
+    n = len(text)
     while True:
         start = text.find(open_prefix, pos)
         if start < 0:
-            break
-        after = start + len(open_prefix)
+            return -1, -1
+        after = start + prefix_len
         # <t3_context_x> のような別タグは対象外 (直後は '>' か空白のみ許す)
-        if after < len(text) and text[after] != ">" and not text[after].isspace():
-            parts.append(text[pos:after])
+        if after < n and text[after] != ">" and not text[after].isspace():
             pos = after
             continue
         gt = text.find(">", after)
-        end = text.find(close_tag, gt + 1) if gt >= 0 else -1
-        if end < 0:
-            parts.append(text[pos:start])
-            return "".join(parts)
+        if gt < 0:
+            return -1, -1
+        return start, gt
+
+
+def _strip_wrapper(text, tag):
+    """<tag ...>...</tag> をネスト対応・線形時間で除去する。
+
+    閉じタグが無い開きタグは本文中の言及とみなし、後続を捨てずそのまま残す。
+    """
+    close_tag = f"</{tag}>"
+    close_len = len(close_tag)
+    parts = []
+    pos = 0
+    while True:
+        start, gt = _find_open_tag(text, tag, pos)
+        if start < 0:
+            break
+        depth = 1
+        scan = gt + 1
+        while depth > 0:
+            next_open, next_gt = _find_open_tag(text, tag, scan)
+            next_close = text.find(close_tag, scan)
+            if next_close < 0:
+                break
+            if 0 <= next_open < next_close:
+                depth += 1
+                scan = next_gt + 1
+            else:
+                depth -= 1
+                scan = next_close + close_len
+        if depth > 0:
+            # 閉じタグが無い場合は開きタグだけ残して先へ進む
+            parts.append(text[pos : gt + 1])
+            pos = gt + 1
+            continue
         parts.append(text[pos:start])
-        pos = end + len(close_tag)
+        pos = scan
     parts.append(text[pos:])
     return "".join(parts)
 
 
 def strip_antigravity_wrappers(text):
     """USER_INPUT のラッパーを外して本文だけにする。"""
-    for tag in REQUEST_TAGS:
-        inner = _extract_inner(text, tag)
-        if inner is not None:
-            text = inner
-            break
     for tag in WRAPPER_TAGS:
         text = _strip_wrapper(text, tag)
+    for tag in REQUEST_TAGS:
+        inner = _extract_leading_inner(text, tag)
+        if inner is not None:
+            text = inner
     return text
 
 
@@ -127,6 +162,7 @@ def record_to_segment(rec, session_id=None):
         text = clean_text(strip_antigravity_wrappers(content), "user")
         role = "user"
     elif rec_type == "PLANNER_RESPONSE":
+        # ツール呼び出し途中の発話・thinking はノイズになるため最終返答のみ保存する
         if rec.get("tool_calls") or not isinstance(content, str) or not content:
             return None
         text = clean_text(content, "assistant")

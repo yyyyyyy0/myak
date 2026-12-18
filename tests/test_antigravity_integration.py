@@ -338,6 +338,29 @@ def test_hook_indexer_error_fails_open(env, monkeypatch):
     assert "kaboom" in env.log.read_text()
 
 
+def test_hook_skips_non_brain_transcript_without_conversation_id(env):
+    unstructured = env.ag_root / "misc" / "transcript.jsonl"
+    write(unstructured, [ag_user(0, body(1))])
+    payload = json.dumps({"transcriptPath": str(unstructured), "cwd": CWD})
+    assert hooks.dispatch("stop", payload, fmt="antigravity") == 0
+    assert count(env.conn) == 0
+    assert "cannot infer session_id" in env.log.read_text()
+
+
+def test_index_tree_skips_generic_transcript_without_session_id(env, tmp_path):
+    unstructured = tmp_path / "misc" / "transcript.jsonl"
+    write(unstructured, [ag_user(0, body(1))])
+    assert indexer.index_transcript_tree(env.conn, unstructured, fmt="antigravity", cwd=CWD) == 0
+    assert count(env.conn) == 0
+
+
+def test_hook_non_stop_events_rejected_for_antigravity_format(env):
+    write(env.transcript, [ag_user(0, body(1))])
+    assert hooks.dispatch("session-end", hook_payload(env.transcript), fmt="antigravity") == 0
+    assert count(env.conn) == 0
+    assert "only supported for 'stop'" in env.log.read_text()
+
+
 # --- CLI ------------------------------------------------------------------------
 
 

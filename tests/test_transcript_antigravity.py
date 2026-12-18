@@ -44,9 +44,20 @@ def test_strip_user_request_uppercase():
     assert ag.strip_antigravity_wrappers(text) == BODY
 
 
-def test_lowercase_user_request_wins_over_uppercase():
-    text = "<USER_REQUEST>upper</USER_REQUEST><user_request>lower</user_request>"
-    assert ag.strip_antigravity_wrappers(text) == "lower"
+def test_outer_user_request_then_inner_user_request():
+    text = (
+        "<USER_REQUEST>"
+        "<t3_code_instructions>inst</t3_code_instructions>"
+        "<user_request>inner body</user_request>"
+        "<runtime_info>rt</runtime_info>"
+        "</USER_REQUEST>"
+    )
+    assert ag.strip_antigravity_wrappers(text) == "inner body"
+
+
+def test_inline_user_request_tag_in_body_is_preserved():
+    text = "<USER_REQUEST>do <user_request>x</user_request> thing</USER_REQUEST>"
+    assert ag.strip_antigravity_wrappers(text) == "do <user_request>x</user_request> thing"
 
 
 def test_unclosed_user_request_falls_back_to_wrapper_stripping():
@@ -74,12 +85,19 @@ def test_strip_wrapper_repeated_blocks():
     assert ag.strip_antigravity_wrappers(text) == "keep"
 
 
-def test_strip_unclosed_wrapper_drops_tail():
-    assert ag.strip_antigravity_wrappers("keep <runtime_info>never closed") == "keep "
+def test_strip_nested_wrapper():
+    text = "<t3_context><t3_context>a</t3_context>b</t3_context>real"
+    assert ag.strip_antigravity_wrappers(text) == "real"
 
 
-def test_strip_open_tag_without_gt_drops_tail():
-    assert ag.strip_antigravity_wrappers("keep <t3_context version") == "keep "
+def test_strip_unclosed_wrapper_preserves_tail():
+    text = "how do I use <runtime_info> in prompts? please explain"
+    assert ag.strip_antigravity_wrappers(text) == text
+
+
+def test_strip_open_tag_without_gt_preserves_tail():
+    text = "keep <t3_context version"
+    assert ag.strip_antigravity_wrappers(text) == text
 
 
 def test_similar_tag_names_are_not_stripped():
@@ -282,8 +300,9 @@ def test_infer_session_id_from_brain_path(tmp_path):
     assert ag.infer_session_id(str(p)) == "conv-abc"
 
 
-def test_infer_session_id_falls_back_to_stem(tmp_path):
+def test_infer_session_id_falls_back_to_stem_or_none(tmp_path):
     assert ag.infer_session_id(tmp_path / "foo" / "bar.jsonl") == "bar"
     p = tmp_path / "notbrain" / "conv" / ".system_generated" / "logs" / "transcript.jsonl"
-    assert ag.infer_session_id(p) == "transcript"
-    assert ag.infer_session_id("transcript.jsonl") == "transcript"
+    assert ag.infer_session_id(p) is None
+    assert ag.infer_session_id("transcript.jsonl") is None
+    assert ag.infer_session_id("transcript_full.jsonl") is None

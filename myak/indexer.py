@@ -266,6 +266,8 @@ def index_transcript_tree(
             project_slug = cwd_to_project_slug(cwd)
         target_path = transcript_antigravity.resolve_transcript_path(session_jsonl)
         resolved_session_id = session_id or transcript_antigravity.infer_session_id(session_jsonl)
+        if not resolved_session_id:
+            return 0
         return index_session(
             conn, target_path, project_slug, final=final, session_id=resolved_session_id,
             source=SOURCE_ANTIGRAVITY, fmt="antigravity", cwd=cwd,

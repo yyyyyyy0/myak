@@ -28,7 +28,7 @@ def build_parser():
     hook.add_argument("event", choices=["stop", "session-end", "session-start", "prompt"])
     hook.add_argument(
         "--format", choices=["claude-code", "antigravity"], default="claude-code",
-        help="Transcript format of the calling agent (default: claude-code)",
+        help="Transcript format (default: claude-code; antigravity supports 'stop')",
     )
 
     for name, (_mod, _fn, helptext) in PASSTHROUGH.items():

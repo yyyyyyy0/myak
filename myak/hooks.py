@@ -216,11 +216,17 @@ def handle_stop(payload, fmt="claude-code"):
         return
     try:
         if fmt == "antigravity":
+            session_id = (
+                _non_empty_str(payload.get("conversationId"))
+                or transcript_antigravity.infer_session_id(path)
+            )
+            if not session_id:
+                log(f"stop: cannot infer session_id for antigravity transcript: {path}")
+                return
             cwd = _non_empty_str(payload.get("cwd"))
             index_transcript_tree(
                 conn, path, cwd_to_project_slug(cwd) if cwd else None, final=False,
-                fmt="antigravity", session_id=_non_empty_str(payload.get("conversationId")),
-                cwd=cwd,
+                fmt="antigravity", session_id=session_id, cwd=cwd,
             )
         else:
             index_transcript_tree(conn, path, _project_slug(payload), final=False)
@@ -306,6 +312,9 @@ def dispatch(event, stdin_text, fmt="claude-code"):
             return 0
         if fmt not in SUPPORTED_FORMATS:
             log(f"{event}: unknown hook format: {fmt!r}")
+            return 0
+        if fmt == "antigravity" and event != "stop":
+            log(f"{event}: format {fmt!r} is only supported for 'stop'")
             return 0
         try:
             payload = json.loads(stdin_text) if stdin_text and stdin_text.strip() else None
