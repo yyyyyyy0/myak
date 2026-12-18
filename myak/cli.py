@@ -26,6 +26,10 @@ def build_parser():
 
     hook = sub.add_parser("hook", help="Run a Claude Code hook handler (reads JSON on stdin)")
     hook.add_argument("event", choices=["stop", "session-end", "session-start", "prompt"])
+    hook.add_argument(
+        "--format", choices=["claude-code", "antigravity"], default="claude-code",
+        help="Transcript format (default: claude-code; antigravity supports 'stop')",
+    )
 
     for name, (_mod, _fn, helptext) in PASSTHROUGH.items():
         p = sub.add_parser(name, help=helptext, add_help=False)
@@ -244,7 +248,7 @@ def main(argv=None):
             stdin_text = sys.stdin.read()
         except Exception:  # noqa: BLE001
             pass
-        return dispatch(args.event, stdin_text)
+        return dispatch(args.event, stdin_text, fmt=args.format)
     if args.command == "save":
         return cmd_save(args)
     if args.command == "migrate":
