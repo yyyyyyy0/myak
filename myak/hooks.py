@@ -12,10 +12,15 @@ import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from myak import config
+from myak import config, transcript_antigravity
 from myak.config import get_connection
 from myak.db import DatabaseLocked, require_current
-from myak.indexer import cwd_to_project_slug, index_transcript_tree, init_db
+from myak.indexer import (
+    SUPPORTED_FORMATS,
+    cwd_to_project_slug,
+    index_transcript_tree,
+    init_db,
+)
 
 LOG_MAX_BYTES = 256 * 1024
 LOG_BACKUP_COUNT = 1
@@ -102,10 +107,33 @@ def _open_current():
     return None
 
 
-def _transcript(payload, event):
-    tp = payload.get("transcript_path")
+def _under(path, root):
+    """path が root 配下か (どちらも resolve 済み)。"""
+    try:
+        return os.path.commonpath([str(path), str(root)]) == str(root)
+    except ValueError:  # 別ドライブ等
+        return False
+
+
+def _antigravity_roots():
+    roots = []
+    for root in config.antigravity_transcript_roots():
+        try:
+            roots.append(Path(root).expanduser().resolve())
+        except (OSError, RuntimeError):
+            continue
+    return roots
+
+
+def _transcript(payload, event, fmt="claude-code"):
+    if fmt == "antigravity":
+        tp = payload.get("transcriptPath") or payload.get("transcript_path")
+        key = "transcriptPath"
+    else:
+        tp = payload.get("transcript_path")
+        key = "transcript_path"
     if not isinstance(tp, str) or not tp:
-        log(f"{event}: no transcript_path in payload")
+        log(f"{event}: no {key} in payload")
         return None
     raw = Path(tp).expanduser()
     try:
@@ -117,11 +145,32 @@ def _transcript(payload, event):
     if is_link or not path.is_file():
         log(f"{event}: transcript rejected (symlink or not a file): {raw}")
         return None
+    if fmt == "antigravity":
+        roots = _antigravity_roots()
+        root = next((r for r in roots if _under(path, r)), None)
+        if path.suffix != ".jsonl" or root is None:
+            log(f"{event}: transcript rejected (must be .jsonl under an antigravity root): {raw}")
+            return None
+        return _prefer_full_transcript(path, root)
     root = config.PROJECTS_DIR.resolve()
-    if path.suffix != ".jsonl" or os.path.commonpath([str(path), str(root)]) != str(root):
+    if path.suffix != ".jsonl" or not _under(path, root):
         log(f"{event}: transcript rejected (must be .jsonl under {root}): {raw}")
         return None
     return path
+
+
+def _prefer_full_transcript(path, root):
+    """transcript_full.jsonl が安全 (非 symlink・通常ファイル・root 配下) ならそちらを返す。"""
+    full = transcript_antigravity.resolve_transcript_path(path)
+    if full == path:
+        return path
+    try:
+        resolved = full.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return path
+    if full.is_symlink() or not resolved.is_file() or not _under(resolved, root):
+        return path
+    return resolved
 
 
 def _project_slug(payload):
@@ -153,8 +202,12 @@ def _wait_for_tail(path, message):
     time.sleep(RETRY_SLEEP)
 
 
-def handle_stop(payload):
-    path = _transcript(payload, "stop")
+def _non_empty_str(value):
+    return value if isinstance(value, str) and value else None
+
+
+def handle_stop(payload, fmt="claude-code"):
+    path = _transcript(payload, "stop", fmt)
     if path is None:
         return
     _wait_for_tail(path, payload.get("last_assistant_message"))
@@ -162,7 +215,15 @@ def handle_stop(payload):
     if conn is None:
         return
     try:
-        index_transcript_tree(conn, path, _project_slug(payload), final=False)
+        if fmt == "antigravity":
+            cwd = _non_empty_str(payload.get("cwd"))
+            index_transcript_tree(
+                conn, path, cwd_to_project_slug(cwd) if cwd else None, final=False,
+                fmt="antigravity", session_id=_non_empty_str(payload.get("conversationId")),
+                cwd=cwd,
+            )
+        else:
+            index_transcript_tree(conn, path, _project_slug(payload), final=False)
     except DatabaseLocked as e:
         log(f"stop: {e}")
     finally:
@@ -237,11 +298,14 @@ def handle_session_start(payload):
     )
 
 
-def dispatch(event, stdin_text):
+def dispatch(event, stdin_text, fmt="claude-code"):
     """hook イベントを処理する。常に 0 を返し、例外を投げない。"""
     try:
         if event not in EVENTS:
             log(f"unknown hook event: {event!r}")
+            return 0
+        if fmt not in SUPPORTED_FORMATS:
+            log(f"{event}: unknown hook format: {fmt!r}")
             return 0
         try:
             payload = json.loads(stdin_text) if stdin_text and stdin_text.strip() else None
@@ -252,7 +316,7 @@ def dispatch(event, stdin_text):
             log(f"{event}: empty or non-object stdin")
             return 0
         if event == "stop":
-            handle_stop(payload)
+            handle_stop(payload, fmt)
         elif event == "session-end":
             handle_session_end(payload)
         elif event == "session-start":

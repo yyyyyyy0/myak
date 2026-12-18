@@ -9,6 +9,16 @@ MEMORY_DIR = Path(os.environ.get("MYAK_DIR", CLAUDE_DIR / "memory"))
 DB_PATH = MEMORY_DIR / "memory.db"
 PROJECTS_DIR = CLAUDE_DIR / "projects"
 
+# Antigravity の transcript 置き場 (brain/<conversation-id>/.system_generated/logs/)
+ANTIGRAVITY_DIR = Path(
+    os.environ.get("MYAK_ANTIGRAVITY_DIR", Path.home() / ".gemini" / "antigravity")
+)
+T3_ANTIGRAVITY_DIR = Path(
+    os.environ.get(
+        "MYAK_T3_ANTIGRAVITY_DIR", Path.home() / ".t3" / "userdata" / "providers" / "antigravity"
+    )
+)
+
 # 機械ローカルの状態 (インクリメンタル索引のカーソル)。同期対象外。
 STATE_DIR = Path(os.environ.get("MYAK_STATE_DIR", CLAUDE_DIR / "myak-state"))
 STATE_DB_PATH = STATE_DIR / "state.db"
@@ -54,6 +64,11 @@ def vec_disabled():
     1 / true / yes / on (大文字小文字不問) のときだけ有効。それ以外 (空・0・false 等) は無効。
     """
     return os.environ.get("MYAK_DISABLE_VEC", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def antigravity_transcript_roots():
+    """hook が受理する Antigravity transcript のルート (テストで差し替え可)。"""
+    return [ANTIGRAVITY_DIR, T3_ANTIGRAVITY_DIR]
 
 
 def home_parts():

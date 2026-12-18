@@ -8,6 +8,8 @@ import re
 
 SOURCE_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
 SOURCE_CLAUDE_CODE = "claude-code"  # 予約: トランスクリプトの indexer だけが書く
+# Antigravity transcript の indexer が書く (MCP/CLI からも名乗れる)
+SOURCE_ANTIGRAVITY = "antigravity"
 SOURCE_MCP_FALLBACK = "mcp"
 SOURCE_CLI_DEFAULT = "cli"
 SOURCE_ENV = "MYAK_SOURCE"

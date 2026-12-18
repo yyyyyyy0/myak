@@ -11,18 +11,22 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from myak import transcript_antigravity
 from myak.config import (
     PROJECTS_DIR,
     ensure_memory_dir,
     get_connection,
 )
 from myak.db import DatabaseLocked, create_schema, is_locked_error, require_current
+from myak.source import SOURCE_ANTIGRAVITY, SOURCE_CLAUDE_CODE
 from myak.state import clear_cursor, fingerprint, get_cursor, set_cursor
 from myak.transcript import extract_segments as _extract_segments
 from myak.transcript import (
     extract_text_content,  # noqa: F401  (backward compat)
     read_agent_meta,
 )
+
+SUPPORTED_FORMATS = ("claude-code", "antigravity")
 
 
 def init_db(conn):
@@ -98,7 +102,7 @@ def _is_legacy_session(conn, session_id):
 _INSERT_SEGMENT = (
     "INSERT INTO segments"
     "(session_id, role, content, timestamp, uuid, agent_id, agent_type, source) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, 'claude-code') "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
     "ON CONFLICT(session_id, agent_id, uuid) WHERE uuid IS NOT NULL DO NOTHING"
 )
 
@@ -116,11 +120,13 @@ _UPSERT_SESSION = (
 
 def index_session(
     conn, jsonl_path, project_slug=None, *, final=False, agent_id="", agent_type=None,
-    session_id=None,
+    session_id=None, source=None, fmt="claude-code", cwd=None,
 ):
     """1 transcript ファイルをインクリメンタルにインデックスする。挿入行数を返す。
 
     session_id 省略時はファイル名 stem。サブエージェントでは親セッション ID を渡す。
+    fmt は transcript の形式 (SUPPORTED_FORMATS)。source 省略時は形式に応じた書き込み元名。
+    cwd を渡すとレコード内の cwd より優先して sessions.cwd に使う。
     書き込みロックが取れない場合は DatabaseLocked を送出する (カーソルは進めない)。
 
     既知の制限 (D2): カーソルの妥当性検査は「サイズ非縮小・先頭 4KB の sha1 一致・
@@ -128,6 +134,10 @@ def index_session(
     それより後ろを書き換えるファイルは検知できず、書き換え部分は再索引されない。
     その場合は `myak reindex --full` を使う。
     """
+    if fmt not in SUPPORTED_FORMATS:
+        raise ValueError(f"unsupported transcript format: {fmt!r}")
+    if source is None:
+        source = SOURCE_ANTIGRAVITY if fmt == "antigravity" else SOURCE_CLAUDE_CODE
     jsonl_path = Path(jsonl_path)
     if session_id is None:
         session_id = jsonl_path.stem
@@ -148,7 +158,12 @@ def index_session(
 
     # ロック取得前にパースする
     try:
-        segments, new_offset = _extract_segments(jsonl_path, start_offset, final)
+        if fmt == "antigravity":
+            segments, new_offset = transcript_antigravity.extract_segments(
+                jsonl_path, start_offset, final, session_id=session_id
+            )
+        else:
+            segments, new_offset = _extract_segments(jsonl_path, start_offset, final)
         new_size, new_sha = fingerprint(jsonl_path)
     except OSError:
         return 0
@@ -166,7 +181,7 @@ def index_session(
 
     now = datetime.now(timezone.utc).isoformat()
     basename = jsonl_path.name
-    cwd = next((s["cwd"] for s in segments if s.get("cwd")), None)
+    resolved_cwd = cwd or next((s["cwd"] for s in segments if s.get("cwd")), None)
 
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -185,7 +200,7 @@ def index_session(
             _UPSERT_SESSION,
             (
                 session_id, project_slug, segments[0]["timestamp"],
-                segments[-1]["timestamp"], now, cwd,
+                segments[-1]["timestamp"], now, resolved_cwd,
             ),
         )
         for seg in segments:
@@ -194,7 +209,7 @@ def index_session(
                 _INSERT_SEGMENT,
                 (
                     session_id, seg["role"], seg["content"], seg["timestamp"],
-                    uuid, agent_id, agent_type,
+                    uuid, agent_id, agent_type, source,
                 ),
             )
             inserted += max(cur.rowcount, 0)
@@ -235,9 +250,26 @@ def discover_transcripts(session_jsonl):
     return found
 
 
-def index_transcript_tree(conn, session_jsonl, project_slug=None, final=False):
-    """本体とサブエージェントの transcript をすべてインデックスする。挿入行数の合計を返す。"""
+def index_transcript_tree(
+    conn, session_jsonl, project_slug=None, final=False, *, fmt="claude-code", session_id=None,
+    cwd=None,
+):
+    """本体とサブエージェントの transcript をすべてインデックスする。挿入行数の合計を返す。
+
+    fmt="antigravity" は transcript_full.jsonl を優先し、subagents/ は走査しない。
+    """
+    if fmt not in SUPPORTED_FORMATS:
+        raise ValueError(f"unsupported transcript format: {fmt!r}")
     session_jsonl = Path(session_jsonl)
+    if fmt == "antigravity":
+        if project_slug is None and cwd:
+            project_slug = cwd_to_project_slug(cwd)
+        target_path = transcript_antigravity.resolve_transcript_path(session_jsonl)
+        resolved_session_id = session_id or transcript_antigravity.infer_session_id(session_jsonl)
+        return index_session(
+            conn, target_path, project_slug, final=final, session_id=resolved_session_id,
+            source=SOURCE_ANTIGRAVITY, fmt="antigravity", cwd=cwd,
+        )
     if project_slug is None:
         project_slug = session_jsonl.parent.name
     total = 0
@@ -304,10 +336,19 @@ def run_from_cli(argv=None):
         help="Accept an unterminated tail line (default behaviour of this command)",
     )
     parser.add_argument(
+        "--format", choices=list(SUPPORTED_FORMATS), default="claude-code",
+        help="Transcript format (default: claude-code)",
+    )
+    parser.add_argument("--cwd", help="Working directory of the session (derives --project)")
+    parser.add_argument(
         "--embed", action="store_true",
         help="After indexing, embed pending segments if myak[vec] and the model are present",
     )
     args = parser.parse_args(argv)
+
+    project = args.project
+    if args.cwd and not project:
+        project = cwd_to_project_slug(args.cwd)
 
     if args.file:
         jsonl_path = Path(args.file)
@@ -329,7 +370,10 @@ def run_from_cli(argv=None):
             print("Database schema is not current; run `myak migrate` first.", file=sys.stderr)
             sys.exit(1)
         try:
-            count = index_transcript_tree(conn, jsonl_path, args.project, final=True)
+            count = index_transcript_tree(
+                conn, jsonl_path, project, final=True,
+                fmt=args.format, session_id=args.session, cwd=args.cwd,
+            )
         except DatabaseLocked as e:
             print(f"myak: database locked: {e}", file=sys.stderr)
             sys.exit(3)
