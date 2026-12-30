@@ -1,4 +1,4 @@
-"""`myak clean-legacy`: Phase 1 のノイズ規則を uuid 無しの旧行へ遡って適用する。"""
+"""`myak clean-legacy`: 旧行を整形し、uuid の有無を問わず機械生成の引き継ぎ文を削除する。"""
 
 import sqlite3
 import sys
@@ -6,14 +6,14 @@ import sys
 from myak import db
 from myak.config import MAX_CONTENT_LENGTH, MIN_CONTENT_LENGTH
 from myak.textutil import flat as _flat
-from myak.transcript import DROP_TAGS, clean_text
+from myak.transcript import DROP_TAGS, clean_text, is_handoff_noise
 
 EXAMPLE_COUNT = 5
 EXAMPLE_CHARS = 80
 _DROP_PREFIXES = tuple(f"<{t}>" for t in DROP_TAGS)
 _SCAN_SQL = (
-    "SELECT id, session_id, role, content FROM segments "
-    "WHERE uuid IS NULL AND session_id NOT LIKE 'desktop-%'"
+    "SELECT id, session_id, role, content, uuid FROM segments "
+    "WHERE session_id NOT LIKE 'desktop-%'"
 )
 
 
@@ -22,7 +22,7 @@ def classify(role, content):
     if role == "user" and content.lstrip().startswith(_DROP_PREFIXES):
         return "delete", None
     cleaned = clean_text(content, role)
-    if len(cleaned) < MIN_CONTENT_LENGTH:
+    if is_handoff_noise(cleaned) or len(cleaned) < MIN_CONTENT_LENGTH:
         return "delete", None
     cleaned = cleaned[:MAX_CONTENT_LENGTH]
     if cleaned != content:
@@ -33,8 +33,13 @@ def classify(role, content):
 def _scan(conn):
     deletes, updates, examples = [], [], []
     sessions = set()
-    for seg_id, sid, role, content in conn.execute(_SCAN_SQL):
-        action, new = classify(role, content)
+    for seg_id, sid, role, content, uuid in conn.execute(_SCAN_SQL):
+        if uuid is None:
+            action, new = classify(role, content)
+        elif is_handoff_noise(content):
+            action, new = "delete", None
+        else:
+            continue
         if action is None:
             continue
         sessions.add(sid)

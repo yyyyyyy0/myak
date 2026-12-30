@@ -41,6 +41,21 @@ def db_env(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_transcript_dirs(tmp_path, monkeypatch):
+    """backfill (reindex --full を含む) が実機のログを読まないようにする。"""
+    from myak import config
+
+    monkeypatch.setattr(config, "PROJECTS_DIR", tmp_path / "projects")
+    for name, env, dirname in (
+        ("ANTIGRAVITY_DIR", "MYAK_ANTIGRAVITY_DIR", "antigravity"),
+        ("T3_ANTIGRAVITY_DIR", "MYAK_T3_ANTIGRAVITY_DIR", "t3-antigravity"),
+        ("CODEX_SESSIONS_DIR", "MYAK_CODEX_DIR", "codex"),
+    ):
+        monkeypatch.setattr(config, name, tmp_path / dirname)
+        monkeypatch.setenv(env, str(tmp_path / dirname))
+
+
+@pytest.fixture(autouse=True)
 def _isolated_state_dir(tmp_path_factory, monkeypatch):
     """実機の ~/.claude/myak-state を絶対に触らない。"""
     import myak.config

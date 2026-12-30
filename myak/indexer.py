@@ -11,14 +11,14 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from myak import transcript_antigravity
+from myak import transcript_antigravity, transcript_codex
 from myak.config import (
     PROJECTS_DIR,
     ensure_memory_dir,
     get_connection,
 )
 from myak.db import DatabaseLocked, create_schema, is_locked_error, require_current
-from myak.source import SOURCE_ANTIGRAVITY, SOURCE_CLAUDE_CODE
+from myak.source import SOURCE_ANTIGRAVITY, SOURCE_CLAUDE_CODE, SOURCE_CODEX
 from myak.state import clear_cursor, fingerprint, get_cursor, set_cursor
 from myak.transcript import extract_segments as _extract_segments
 from myak.transcript import (
@@ -26,7 +26,7 @@ from myak.transcript import (
     read_agent_meta,
 )
 
-SUPPORTED_FORMATS = ("claude-code", "antigravity")
+SUPPORTED_FORMATS = (SOURCE_CLAUDE_CODE, SOURCE_ANTIGRAVITY, SOURCE_CODEX)
 
 
 def init_db(conn):
@@ -118,13 +118,25 @@ _UPSERT_SESSION = (
 )
 
 
+def _exclude_fork_history(conn, segments, session_id, parent_id):
+    """継承マーカーのない旧 fork でも、索引済みの親と同じメッセージ ID は取り込まない。"""
+    rows = conn.execute(
+        "SELECT uuid FROM segments WHERE session_id = ? AND agent_id = '' AND uuid IS NOT NULL",
+        (parent_id,),
+    )
+    parent_uuids = {
+        uuid.replace(f"codex:{parent_id}:", f"codex:{session_id}:", 1) for (uuid,) in rows
+    }
+    return [seg for seg in segments if seg["uuid"] not in parent_uuids]
+
+
 def index_session(
     conn, jsonl_path, project_slug=None, *, final=False, agent_id="", agent_type=None,
     session_id=None, source=None, fmt="claude-code", cwd=None,
 ):
     """1 transcript ファイルをインクリメンタルにインデックスする。挿入行数を返す。
 
-    session_id 省略時はファイル名 stem。サブエージェントでは親セッション ID を渡す。
+    session_id 省略時は Codex のメタ情報、無ければファイル名 stem を使う。
     fmt は transcript の形式 (SUPPORTED_FORMATS)。source 省略時は形式に応じた書き込み元名。
     cwd を渡すとレコード内の cwd より優先して sessions.cwd に使う。
     書き込みロックが取れない場合は DatabaseLocked を送出する (カーソルは進めない)。
@@ -137,12 +149,8 @@ def index_session(
     if fmt not in SUPPORTED_FORMATS:
         raise ValueError(f"unsupported transcript format: {fmt!r}")
     if source is None:
-        source = SOURCE_ANTIGRAVITY if fmt == "antigravity" else SOURCE_CLAUDE_CODE
+        source = fmt
     jsonl_path = Path(jsonl_path)
-    if session_id is None:
-        session_id = jsonl_path.stem
-    if project_slug is None:
-        project_slug = jsonl_path.parent.name
 
     try:
         size = jsonl_path.stat().st_size
@@ -157,10 +165,27 @@ def index_session(
     start_offset = 0 if full else cursor["offset"]
 
     # ロック取得前にパースする
+    fork_parent = None
     try:
-        if fmt == "antigravity":
+        if fmt == SOURCE_CODEX:
+            meta = transcript_codex.read_session_meta(jsonl_path)
+            thread_id = meta.get("session_id") or jsonl_path.stem
+            parent = meta.get("parent_thread_id")
+            cwd = cwd or meta.get("cwd")
+            project_slug = project_slug or codex_project_slug(cwd)
+            if meta.get("subagent_history_start_ordinal") is None:
+                fork_parent = meta.get("forked_from_id")
+            if meta.get("is_subagent"):
+                parent = parent or meta.get("forked_from_id")
+                agent_id = agent_id or thread_id
+                agent_type = agent_type or meta.get("agent_role") or "subagent"
+            session_id = session_id or parent or thread_id
+            segments, new_offset = transcript_codex.extract_segments(
+                jsonl_path, start_offset, final, session_id=session_id, meta=meta
+            )
+        elif fmt == "antigravity":
             segments, new_offset = transcript_antigravity.extract_segments(
-                jsonl_path, start_offset, final, session_id=session_id
+                jsonl_path, start_offset, final, session_id=session_id or jsonl_path.stem
             )
         else:
             segments, new_offset = _extract_segments(jsonl_path, start_offset, final)
@@ -180,6 +205,8 @@ def index_session(
         conn.isolation_level = None
 
     now = datetime.now(timezone.utc).isoformat()
+    session_id = session_id or jsonl_path.stem
+    project_slug = project_slug or jsonl_path.parent.name
     basename = jsonl_path.name
     resolved_cwd = cwd or next((s["cwd"] for s in segments if s.get("cwd")), None)
 
@@ -192,7 +219,16 @@ def index_session(
 
     inserted = 0
     try:
-        if start_offset == 0 and agent_id == "" and _is_legacy_session(conn, session_id):
+        if fork_parent:
+            segments = _exclude_fork_history(conn, segments, session_id, fork_parent)
+            if not segments:
+                conn.execute("COMMIT")
+                set_cursor(jsonl_path, new_offset, new_size, new_sha)
+                return 0
+        if (
+            fmt != SOURCE_CODEX and start_offset == 0 and agent_id == ""
+            and _is_legacy_session(conn, session_id)
+        ):
             conn.execute(
                 "DELETE FROM segments WHERE session_id = ? AND agent_id = ''", (session_id,)
             )
@@ -261,6 +297,11 @@ def index_transcript_tree(
     if fmt not in SUPPORTED_FORMATS:
         raise ValueError(f"unsupported transcript format: {fmt!r}")
     session_jsonl = Path(session_jsonl)
+    if fmt == SOURCE_CODEX:
+        return index_session(
+            conn, session_jsonl, project_slug, final=final, session_id=session_id,
+            fmt=fmt, cwd=cwd,
+        )
     if fmt == "antigravity":
         if project_slug is None and cwd:
             project_slug = cwd_to_project_slug(cwd)
@@ -286,6 +327,10 @@ def index_transcript_tree(
 def cwd_to_project_slug(cwd):
     """cwd をプロジェクトスラグに変換する。"""
     return cwd.replace("/", "-").lstrip("-")
+
+
+def codex_project_slug(cwd):
+    return cwd_to_project_slug(cwd or "") or SOURCE_CODEX
 
 
 def run_from_hook():
@@ -332,7 +377,7 @@ def run_from_cli(argv=None):
     parser = argparse.ArgumentParser(description="Index a session transcript")
     parser.add_argument("--session", help="Session ID")
     parser.add_argument("--project", help="Project slug")
-    parser.add_argument("--file", help="Direct path to JSONL file")
+    parser.add_argument("--file", help="Direct path to JSONL file (required for codex)")
     parser.add_argument(
         "--final", action="store_true",
         help="Accept an unterminated tail line (default behaviour of this command)",
@@ -354,6 +399,8 @@ def run_from_cli(argv=None):
 
     if args.file:
         jsonl_path = Path(args.file)
+    elif args.format == SOURCE_CODEX:
+        parser.error("--format codex requires --file")
     elif args.session:
         jsonl_path = find_jsonl_for_session(args.session, args.project)
     else:

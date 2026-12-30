@@ -306,3 +306,14 @@ def test_infer_session_id_falls_back_to_stem_or_none(tmp_path):
     assert ag.infer_session_id(p) is None
     assert ag.infer_session_id("transcript.jsonl") is None
     assert ag.infer_session_id("transcript_full.jsonl") is None
+
+
+@pytest.mark.parametrize("prefix", [
+    "Context handoff (full_thread_summary):", '[T3 Code: the agent in T3 thread "',
+])
+def test_handoff_after_unwrapping(prefix):
+    noise = prefix + BODY
+    assert ag.record_to_segment(user(f"<user_request>  {noise}</user_request>")) is None
+    assert ag.record_to_segment(planner("\n" + noise)) is None
+    quoted = "ここで引用します。\n" + noise
+    assert ag.record_to_segment(user(quoted))["content"] == quoted.strip()

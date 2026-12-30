@@ -4,10 +4,11 @@ import argparse
 import sys
 import time
 
-from myak import config
+from myak import config, transcript_antigravity, transcript_codex
 from myak.config import ensure_memory_dir, get_connection
 from myak.db import DatabaseLocked, require_current
-from myak.indexer import index_transcript_tree, init_db
+from myak.indexer import SUPPORTED_FORMATS, codex_project_slug, index_transcript_tree, init_db
+from myak.source import SOURCE_ANTIGRAVITY, SOURCE_CLAUDE_CODE, SOURCE_CODEX
 
 
 def _embed_after_index(conn):
@@ -25,7 +26,67 @@ def _embed_after_index(conn):
         print(f"warning: embedding failed: {e}", file=sys.stderr)
 
 
-def backfill(project_filter=None, rebuild_fts=False):
+def _claude_transcripts(project_filter):
+    root = config.PROJECTS_DIR
+    if not root.is_dir():
+        return
+    for project in sorted(root.iterdir()):
+        if not project.is_dir() or (project_filter and project_filter not in project.name):
+            continue
+        files = sorted(project.glob("*.jsonl"))
+        if files:
+            print(f"\n[{project.name}] {len(files)} files")
+            for path in files:
+                yield path, project.name
+
+
+def _jsonl_files(root):
+    """ディレクトリのリンクもファイルのリンクも辿らない。"""
+    if root.is_symlink() or not root.is_dir():
+        return
+    for directory, dirs, files in root.walk(follow_symlinks=False):
+        dirs.sort()
+        for name in sorted(files):
+            if name.endswith(".jsonl"):
+                path = directory / name
+                if not path.is_symlink() and path.is_file():
+                    yield path
+
+
+def _antigravity_transcripts(conn, project_filter):
+    seen = set()
+    for root in config.antigravity_transcript_roots():
+        for path in _jsonl_files(root):
+            if not path.match("brain/*/.system_generated/logs/transcript*.jsonl"):
+                continue
+            path = transcript_antigravity.resolve_transcript_path(path)
+            if path in seen:
+                continue
+            seen.add(path)
+            sid = transcript_antigravity.infer_session_id(path)
+            # hook 経由で索引済みなら、そこで記録したプロジェクト名も検索に使う。
+            row = conn.execute(
+                "SELECT project_path FROM sessions WHERE session_id = ?", (sid,)
+            ).fetchone()
+            slug = (row and row[0]) or SOURCE_ANTIGRAVITY
+            if not project_filter or project_filter in sid or project_filter in slug:
+                yield path, slug
+
+
+def _codex_transcripts(project_filter):
+    for path in _jsonl_files(config.CODEX_SESSIONS_DIR):
+        if project_filter:
+            try:
+                cwd = transcript_codex.read_session_meta(path).get("cwd") or ""
+            except OSError:
+                continue
+            slug = codex_project_slug(cwd)
+            if project_filter not in slug and project_filter not in cwd:
+                continue
+        yield path, None  # プロジェクト名は index_session で cwd から決定する
+
+
+def backfill(project_filter=None, rebuild_fts=False, source="all"):
     """全 transcript (サブエージェント含む) をインデックスする。終了コードを返す。"""
     ensure_memory_dir()
     conn = get_connection()
@@ -44,35 +105,32 @@ def backfill(project_filter=None, rebuild_fts=False):
         locked = []
         start = time.time()
 
-        projects_dir = config.PROJECTS_DIR
-        project_dirs = sorted(projects_dir.iterdir()) if projects_dir.is_dir() else []
-
-        for project_dir in project_dirs:
-            if not project_dir.is_dir():
-                continue
-            if project_filter and project_filter not in project_dir.name:
-                continue
-
-            jsonl_files = sorted(project_dir.glob("*.jsonl"))
-            if not jsonl_files:
-                continue
-
-            project_slug = project_dir.name
-            print(f"\n[{project_slug}] {len(jsonl_files)} files")
-
-            for jsonl_path in jsonl_files:
+        sources = {
+            SOURCE_CLAUDE_CODE: _claude_transcripts(project_filter),
+            SOURCE_ANTIGRAVITY: _antigravity_transcripts(conn, project_filter),
+            SOURCE_CODEX: _codex_transcripts(project_filter),
+        }
+        for fmt in SUPPORTED_FORMATS if source == "all" else (source,):
+            indexed = created = unchanged = 0
+            for jsonl_path, project_slug in sources[fmt]:
                 try:
-                    count = index_transcript_tree(conn, jsonl_path, project_slug, final=True)
+                    count = index_transcript_tree(
+                        conn, jsonl_path, project_slug, final=True, fmt=fmt
+                    )
                 except DatabaseLocked:
                     locked.append(str(jsonl_path))
                     print(f"  ! {jsonl_path.name}: database locked", file=sys.stderr)
                     continue
                 if count > 0:
-                    total_sessions += 1
-                    total_segments += count
+                    indexed += 1
+                    created += count
                     print(f"  + {jsonl_path.name}: {count} segments")
                 else:
-                    skipped += 1
+                    unchanged += 1
+            print(f"[{fmt}] {indexed} indexed, {created} segments, {unchanged} skipped")
+            total_sessions += indexed
+            total_segments += created
+            skipped += unchanged
 
         if rebuild_fts:
             conn.execute("INSERT INTO segments_fts(segments_fts) VALUES('rebuild')")
@@ -98,15 +156,22 @@ def backfill(project_filter=None, rebuild_fts=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Backfill all session transcripts")
-    parser.add_argument("project", nargs="?", help="Filter by project slug (partial match)")
+    parser.add_argument(
+        "project", nargs="?",
+        help="Match part of a project slug, Antigravity session ID or Codex working directory",
+    )
     parser.add_argument("--project", dest="project_opt", help="Same as the positional filter")
     parser.add_argument(
         "--rebuild-fts", action="store_true", help="Rebuild the FTS index after indexing"
     )
+    parser.add_argument(
+        "--source", choices=("all", *SUPPORTED_FORMATS), default="all",
+        help="Transcript source to index (default: all)",
+    )
     args = parser.parse_args(argv)
 
     project = args.project_opt or args.project
-    sys.exit(backfill(project_filter=project, rebuild_fts=args.rebuild_fts))
+    sys.exit(backfill(project_filter=project, rebuild_fts=args.rebuild_fts, source=args.source))
 
 
 if __name__ == "__main__":

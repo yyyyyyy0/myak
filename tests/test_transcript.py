@@ -291,3 +291,15 @@ class TestFinalAndStartOffsets:
         segs, off = extract_segments(p)
         assert [s["start_offset"] for s in segs] == [0, len(a)]
         assert off == 2 * len(a)
+
+
+@pytest.mark.parametrize("prefix", transcript.HANDOFF_NOISE_PREFIXES)
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_handoff_only_at_start_after_cleaning(prefix, role):
+    body = prefix + LONG
+    assert transcript.is_handoff_noise(" \n\t" + body)
+    assert record_to_segment(_rec("<system-reminder>x</system-reminder>\n" + body)) is None
+    msg = {"role": role, "content": "\x01 " + body}
+    assert record_to_segment(_rec("", type=role, message=msg)) is None
+    msg["content"] = "これは通常の会話での引用です。\n" + body
+    assert record_to_segment(_rec("", type=role, message=msg))["content"] == msg["content"]

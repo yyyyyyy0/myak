@@ -9,7 +9,7 @@ from pathlib import Path
 
 from myak.config import MAX_CONTENT_LENGTH, MIN_CONTENT_LENGTH
 from myak.redact import redact
-from myak.transcript import REDACT_MARGIN, clean_text, iter_records_with_start
+from myak.transcript import REDACT_MARGIN, clean_text, is_handoff_noise, iter_records_with_start
 
 TRANSCRIPT_NAME = "transcript.jsonl"
 FULL_TRANSCRIPT_NAME = "transcript_full.jsonl"
@@ -91,7 +91,7 @@ def _find_open_tag(text, tag, pos):
         return start, gt
 
 
-def _strip_wrapper(text, tag):
+def strip_wrapper(text, tag):
     """<tag ...>...</tag> をネスト対応・線形時間で除去する。
 
     閉じタグが無い開きタグは本文中の言及とみなし、後続を捨てずそのまま残す。
@@ -131,7 +131,7 @@ def _strip_wrapper(text, tag):
 def strip_antigravity_wrappers(text):
     """USER_INPUT のラッパーを外して本文だけにする。"""
     for tag in WRAPPER_TAGS:
-        text = _strip_wrapper(text, tag)
+        text = strip_wrapper(text, tag)
     for tag in REQUEST_TAGS:
         inner = _extract_leading_inner(text, tag)
         if inner is not None:
@@ -170,6 +170,8 @@ def record_to_segment(rec, session_id=None):
     else:
         return None
 
+    if is_handoff_noise(text):
+        return None
     text = redact(text[: MAX_CONTENT_LENGTH + REDACT_MARGIN])
     if len(text) < MIN_CONTENT_LENGTH:
         return None

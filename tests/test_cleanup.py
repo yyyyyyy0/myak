@@ -231,3 +231,41 @@ def test_forget_segments_survives_garbage_vec_db(db):
     config.VEC_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     config.VEC_DB_PATH.write_bytes(bytes(range(256)) * 40)
     assert vec.forget_segments(conn, [1]) == 0
+
+
+def test_handoff_cleanup_including_uuid_rows(db, tmp_path, monkeypatch):
+    from myak import vec
+
+    _, conn = db
+    context = " \nContext handoff (full_thread_summary): " + LONG
+    agent = '[T3 Code: the agent in T3 thread "a" sent this message, not the user.] ' + LONG
+    seed(conn, "partial", [
+        ("user", context, "new-1"), ("assistant", agent, None),
+        ("user", LONG + context, "new-2"), ("user", "short", "new-3"),
+    ])
+    seed(conn, "empty", [("assistant", agent, "new-4")])
+    seed(conn, "desktop-2", [("user", context, "new-5"), ("user", agent, None)])
+    removed_ids = {i for (i,) in conn.execute(
+        "SELECT id FROM segments WHERE session_id IN ('partial','empty') AND content IN (?,?)",
+        (context, agent),
+    )}
+    forgotten = []
+    monkeypatch.setattr(vec, "forget_segments", lambda c, ids: forgotten.extend(ids))
+    dry = cleanup.clean_legacy(conn, dry_run=True)
+    assert (dry["deleted"], dry["updated"], dry["backup"]) == (8, 1, None)
+    assert not forgotten and fts(conn, "full_thread_summary") == 3
+    result = cleanup.clean_legacy(conn, backup_dir=tmp_path / "backup")
+    assert (result["deleted"], result["updated"], result["sessions_removed"]) == (8, 1, 2)
+    assert removed_ids <= set(forgotten)
+    backup = sqlite3.connect(result["backup"])
+    assert fts(backup, "full_thread_summary") == 3
+    backup.close()
+    assert fts(conn, "full_thread_summary") == 2
+    assert conn.execute(
+        "SELECT session_id, segment_count FROM sessions "
+        "WHERE session_id IN ('partial','empty','desktop-2') ORDER BY session_id"
+    ).fetchall() == [("desktop-2", 2), ("partial", 2)]
+    assert conn.execute(
+        "SELECT content FROM segments WHERE session_id = 'partial' ORDER BY id"
+    ).fetchall() == [(LONG + context,), ("short",)]
+    assert cleanup.clean_legacy(conn, dry_run=True)["deleted"] == 0
