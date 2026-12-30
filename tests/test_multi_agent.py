@@ -332,7 +332,10 @@ def test_query_json_and_source_filter(mixed, capsys):
     query.main(["garage", "--no-hybrid", "--json", "--source", "muse"])
     data = json.loads(capsys.readouterr().out)
     assert len(data) == 1
-    assert set(data[0]) == {"timestamp", "project", "role", "source", "session_id", "content"}
+    assert set(data[0]) == {
+        "id", "timestamp", "project", "role", "source", "session_id", "content"
+    }
+    assert isinstance(data[0]["id"], int)  # `myak context <id>` に渡す参照 ID
     assert data[0]["source"] == "muse" and data[0]["project"] == "muse"
     # --json は session_id と timestamp を切り詰めない
     assert data[0]["session_id"] == "desktop-a"
@@ -381,3 +384,273 @@ def test_indexer_writes_claude_code_source(tmp_path, db_env, monkeypatch):
         ("claude-code",)
     ]
     env.conn.close()
+
+
+# --- 絞り込みは候補を取る段階で掛かる (issue #20) ----------------------------------------------
+
+
+def _insert(conn, session_id, content, *, source=None, uuid=None, project="-Users-x-proj",
+            days_ago=0):
+    """現行スキーマの DB に 1 件足して segment id を返す。"""
+    from datetime import datetime, timedelta, timezone
+
+    stamp = (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
+    conn.execute(
+        "INSERT OR IGNORE INTO sessions(session_id, project_path) VALUES (?, ?)",
+        (session_id, project),
+    )
+    return conn.execute(
+        "INSERT INTO segments(session_id, role, content, timestamp, uuid, agent_id, source)"
+        " VALUES (?, 'user', ?, ?, ?, '', ?)",
+        (session_id, content, stamp, uuid, source),
+    ).lastrowid
+
+
+@pytest.fixture
+def crowded(mem):
+    """新しい claude-code 30 件と、古い codex / antigravity が 1 件ずつ。どれも同じ語に一致する。"""
+    from myak.config import get_connection
+    from myak.indexer import init_db
+
+    conn = get_connection()
+    init_db(conn)
+    for n in range(30):
+        _insert(conn, f"cc-{n:02d}", f"quokka deployment runbook revision {n}",
+                source="claude-code", uuid=f"cc{n}")
+    codex = _insert(conn, "codex-1", "quokka deployment runbook kept by codex",
+                    source="codex", uuid="cx1", days_ago=120, project="-Users-x-Tools-Codex")
+    anti = _insert(conn, "anti-1", "quokka deployment runbook kept by antigravity",
+                   source="antigravity", uuid="ag1", days_ago=120)
+    conn.close()
+    return {"codex": codex, "antigravity": anti}
+
+
+@pytest.mark.parametrize("name", ["codex", "antigravity"])
+def test_minority_source_is_not_crowded_out_by_claude_code(crowded, capsys, name):
+    """全体の上位を取ってから絞ると、30 件の claude-code に枠を取られて 0 件になっていた。"""
+    assert all(
+        h["agent_source"] == "claude-code" for h in query.search("quokka deployment runbook", 25)
+    )
+    query.main(["quokka deployment runbook", "--no-hybrid", "--json", "--source", name])
+    data = json.loads(capsys.readouterr().out)
+    assert [d["id"] for d in data] == [crowded[name]]
+    assert data[0]["source"] == name
+    out = mcp_server.myak_search("quokka deployment runbook", source=name)
+    assert f"kept by {name}" in out and "revision" not in out
+
+
+def test_minority_project_is_not_crowded_out(crowded, capsys):
+    query.main(["quokka deployment runbook", "--no-hybrid", "--json", "--project", "codex"])
+    assert [d["id"] for d in json.loads(capsys.readouterr().out)] == [crowded["codex"]]
+    out = mcp_server.myak_search("quokka deployment runbook", project=" tools-CODEX ")
+    assert "kept by codex" in out and "revision" not in out
+
+
+def test_source_filter_still_honours_limit(crowded, capsys):
+    query.main(["quokka deployment runbook", "--no-hybrid", "--json", "--limit", "4",
+                "--source", "claude-code", "--source", "codex"])
+    data = json.loads(capsys.readouterr().out)
+    assert len(data) == 4 and {d["source"] for d in data} <= {"claude-code", "codex"}
+
+
+def test_source_and_project_filters_combine_with_and(crowded, capsys):
+    args = ["quokka deployment runbook", "--no-hybrid", "--json", "--limit", "20"]
+    query.main([*args, "--source", "codex", "--project", "tools"])
+    assert [d["id"] for d in json.loads(capsys.readouterr().out)] == [crowded["codex"]]
+    query.main([*args, "--source", "antigravity", "--project", "tools"])
+    assert json.loads(capsys.readouterr().out) == []
+    out = mcp_server.myak_search("quokka deployment runbook", source="codex", project="x-proj")
+    assert out.startswith("No memories found")
+
+
+LEGACY_ROWS = [  # (source, uuid) の組み合わせ。content はどれも同じ語に一致する
+    (None, None), (None, "abc"), (None, "save:1"), (None, "SAVE:1"), (None, "sav"),
+    (None, "xsave:1"), ("", None), ("", "save:2"), ("claude-code", "u1"),
+    ("claude-code", "save:3"), ("codex", "u2"), ("codex", "save:4"), ("muse", None),
+]
+
+
+@pytest.fixture
+def legacy(mem):
+    from myak.config import get_connection
+    from myak.indexer import init_db
+
+    conn = get_connection()
+    init_db(conn)
+    rows = {}
+    for n, (src, uuid) in enumerate(LEGACY_ROWS):
+        rows[_insert(conn, f"s{n}", f"numbat ledger entry {n}", source=src, uuid=uuid)] = (
+            src, uuid
+        )
+    yield conn, rows
+    conn.close()
+
+
+@pytest.mark.parametrize("wanted", ["claude-code", "codex", "muse", "nobody", ""])
+def test_source_filter_matches_derive_legacy_source_exactly(legacy, wanted):
+    """SQL 側の絞り込みが、読み出し側の推定 (derive_legacy_source) と同じ行を選ぶ。"""
+    from myak import search
+
+    conn, rows = legacy
+    expected = {i for i, (src, uuid) in rows.items()
+                if source.derive_legacy_source(src, uuid) == wanted}
+    got = {i for i, _ in search.fts_candidates(conn, "numbat ledger", 100, sources=[wanted])}
+    assert got == expected
+    hits = query.search("numbat ledger", 100, sources=[wanted])
+    assert {h["segment_id"] for h in hits} == expected
+    # 検索後に絞る旧ヘルパーと同じ行になる
+    old = query.filter_by_source(query.search("numbat ledger", 100), [wanted])
+    assert {h["segment_id"] for h in old} == expected
+
+
+def test_legacy_null_source_rows_are_found_as_claude_code(legacy, capsys):
+    conn, rows = legacy
+    query.main(["numbat ledger", "--no-hybrid", "--json", "--limit", "50",
+                "--source", "Claude-Code"])
+    data = json.loads(capsys.readouterr().out)
+    assert {d["source"] for d in data} == {"claude-code"}
+    legacy_ids = {i for i, (src, uuid) in rows.items() if src is None and uuid in (None, "abc")}
+    assert legacy_ids and legacy_ids <= {d["id"] for d in data}
+    saved = next(i for i, pair in rows.items() if pair == (None, "save:1"))
+    assert saved not in {d["id"] for d in data}  # 書き込み元が分からない旧 save は誰にも属さない
+
+
+def test_several_sources_are_ored_and_normalised(legacy):
+    from myak import search
+
+    conn, rows = legacy
+    got = {i for i, _ in search.fts_candidates(
+        conn, "numbat ledger", 100, sources=[" CODEX ", "muse", "codex"])}
+    assert got == {i for i, (src, _) in rows.items() if src in ("codex", "muse")}
+
+
+@pytest.fixture
+def projects(mem):
+    from myak.config import get_connection
+    from myak.indexer import init_db
+
+    conn = get_connection()
+    init_db(conn)
+    paths = ["-Users-x-Alpha", "-Users-x-beta_app", "-Users-x-betaXapp", "-Users-x-100%done",
+             "-Users-x-ÉCOLE", None]
+    rows = {
+        _insert(conn, f"p{n}", f"bilby ticket number {n}", project=path, uuid=f"u{n}",
+                source="claude-code"): path
+        for n, path in enumerate(paths)
+    }
+    yield conn, rows
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "needles,expected",
+    [
+        (["ALPHA"], {"-Users-x-Alpha"}),
+        (["users-x"], {"-Users-x-Alpha", "-Users-x-beta_app", "-Users-x-betaXapp",
+                       "-Users-x-100%done", "-Users-x-ÉCOLE"}),
+        (["beta_app"], {"-Users-x-beta_app"}),      # _ は 1 文字ワイルドカードにならない
+        (["100%"], {"-Users-x-100%done"}),          # % もそのままの文字
+        (["%"], {"-Users-x-100%done"}),
+        (["école"], {"-Users-x-ÉCOLE"}),            # ASCII 以外も大文字小文字を無視する
+        (["alpha", "BETAx"], {"-Users-x-Alpha", "-Users-x-betaXapp"}),
+        (["nomatch"], set()),
+    ],
+)
+def test_project_filter_is_a_case_insensitive_literal_substring(projects, needles, expected):
+    from myak import search
+
+    conn, rows = projects
+    got = {rows[i] for i, _ in search.fts_candidates(conn, "bilby ticket", 100, projects=needles)}
+    assert got == expected
+    hits = query.search("bilby ticket", 100, projects=needles)
+    assert {h["project"] for h in hits} == expected
+    # 検索後に絞る旧ヘルパーと同じ行になる
+    old = query.filter_by_project(query.search("bilby ticket", 100), needles)
+    assert {h["segment_id"] for h in old} == {h["segment_id"] for h in hits}
+
+
+def test_empty_project_needle_matches_everything(projects):
+    from myak import search
+
+    conn, rows = projects
+    assert len(search.fts_candidates(conn, "bilby ticket", 100, projects=[""])) == len(rows)
+    assert len(search.fts_candidates(conn, "bilby ticket", 100, projects=[])) == len(rows)
+    assert len(search.fts_candidates(conn, "bilby ticket", 100, sources=[])) == len(rows)
+
+
+def test_filters_accept_a_single_string(legacy):
+    from myak import search
+
+    conn, rows = legacy
+    one = search.fts_candidates(conn, "numbat ledger", 100, sources="codex")
+    assert one and one == search.fts_candidates(conn, "numbat ledger", 100, sources=["codex"])
+    assert search.fts_candidates(conn, "numbat ledger", 100, projects="X-PROJ") == (
+        search.fts_candidates(conn, "numbat ledger", 100)
+    )
+
+
+def test_post_filter_helpers_are_kept_for_callers(crowded):
+    """検索後に絞る旧ヘルパーは残してある (検索本体はもう使わない)。"""
+    assert query.fetch_limit(5, False) == 5
+    assert query.fetch_limit(5, True) == 25 and query.fetch_limit(100, True) == 200
+    assert query.fetch_limit(300, True) == 300
+    hits = query.search("quokka deployment runbook", 100)
+    assert [h["segment_id"] for h in query.filter_by_source(hits, [" Codex "])] == [
+        crowded["codex"]
+    ]
+    assert [h["segment_id"] for h in query.filter_by_project(hits, ["TOOLS"])] == [
+        crowded["codex"]
+    ]
+
+
+def test_scoped_candidates_keep_rank_order_and_limit(crowded):
+    from myak import search
+    from myak.config import get_connection
+
+    conn = get_connection()
+    try:
+        scoped = search.fts_candidates(
+            conn, "quokka deployment runbook", 7, sources=["claude-code"]
+        )
+        assert len(scoped) == 7
+        assert [r for _, r in scoped] == sorted(r for _, r in scoped)
+        assert search.fts_candidates(conn, '"', 5, sources=["codex"]) == []  # 構文エラーは空
+    finally:
+        conn.close()
+
+
+def test_mcp_search_project_filter_and_blank_project(mixed):
+    out = mcp_server.myak_search("garage", project="ALPHA")
+    assert "automobile repair" in out and "door opener" not in out and "muse agent" not in out
+    everything = mcp_server.myak_search("garage", project="   ")
+    assert "automobile repair" in everything and "door opener" in everything
+
+
+def test_mcp_search_passes_filters_to_search(mem, monkeypatch):
+    seen = []
+    monkeypatch.setattr(mcp_server, "search", lambda q, **kw: seen.append(kw) or [])
+    mcp_server.myak_search("garage")
+    mcp_server.myak_search("garage", limit=3, source=" Codex ", project=" myak ")
+    assert seen == [
+        {"max_results": 5, "use_vec": True},
+        {"max_results": 3, "use_vec": True, "sources": ["codex"], "projects": ["myak"]},
+    ]
+
+
+def test_query_main_passes_filters_to_search(mem, monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(query, "search", lambda q, n, **kw: seen.append((n, kw)) or [])
+    query.main(["garage", "--no-hybrid"])
+    query.main(["garage", "--no-hybrid", "--limit", "3", "--source", "codex", "--source", "muse",
+                "--project", "myak"])
+    assert seen == [
+        (5, {"use_vec": False}),
+        (3, {"use_vec": False, "sources": ["codex", "muse"], "projects": ["myak"]}),
+    ]
+
+
+def test_plain_output_carries_segment_and_session_reference(mixed, capsys):
+    query.main(["garage notes muse", "--no-hybrid", "--source", "muse"])
+    out = capsys.readouterr().out
+    hit = query.search("garage notes muse", 5, sources=["muse"])[0]
+    assert f"| muse] #{hit['segment_id']} (session: desktop-)" in out

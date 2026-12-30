@@ -267,3 +267,65 @@ def test_default_embedder_is_cached_per_model(monkeypatch):
     assert search._default_embedder() is first
     assert isinstance(first, vec.FastEmbedEmbedder) and first.local_files_only
     search._cached_fastembed.cache_clear()
+
+
+# --- 絞り込み付きのベクトル検索 (issue #20) ----------------------------------------------------
+
+
+def _scoped_corpus(db_env):
+    """クエリに最も近い claude-code 40 件と、少し遠い codex 1 件 (どれも語彙では一致しない)。"""
+    c = make_db(db_env, ["car"] * 40)
+    c.execute("UPDATE segments SET source = 'claude-code'")
+    c.execute("INSERT INTO sessions(session_id, project_path) VALUES ('s2', '-Users-x-Fleet')")
+    c.execute(
+        "INSERT INTO segments(session_id, role, content, timestamp, source) "
+        "VALUES ('s2', 'user', 'automobile repair notes', ?, 'codex')",
+        (datetime.now(timezone.utc).isoformat(),),
+    )
+    vec.embed_pending(c, FakeEmbedder())
+    c.close()
+
+
+def test_scoped_vector_search_finds_a_minority_source(db_env):
+    _scoped_corpus(db_env)
+    plain = search.hybrid_search("vehicle", 5, embedder=FakeEmbedder())
+    assert plain and all(h["agent_source"] == "claude-code" for h in plain)
+    hits = search.hybrid_search("vehicle", 5, embedder=FakeEmbedder(), sources=["codex"])
+    assert [(h["content"], h["source"]) for h in hits] == [("automobile repair notes", "vec")]
+    by_project = search.hybrid_search("vehicle", 5, embedder=FakeEmbedder(), projects=["fleet"])
+    assert [h["content"] for h in by_project] == ["automobile repair notes"]
+    assert search.hybrid_search("vehicle", 5, embedder=FakeEmbedder(), sources=["muse"]) == []
+
+
+def test_scoped_vector_search_keeps_the_limit(db_env):
+    _scoped_corpus(db_env)
+    hits = search.hybrid_search("vehicle", 3, embedder=FakeEmbedder(), sources=["claude-code"])
+    assert len(hits) == 3 and {h["content"] for h in hits} == {"car"}
+
+
+def test_scoped_vector_search_fetches_more_neighbours_only_when_scoped(db_env, monkeypatch):
+    _scoped_corpus(db_env)
+    asked = []
+    real = vec.vector_candidates
+
+    def spy(conn, embedder, text, k=20):
+        asked.append(k)
+        return real(conn, embedder, text, k)
+
+    monkeypatch.setattr(vec, "vector_candidates", spy)
+    search.hybrid_search("vehicle", 5, embedder=FakeEmbedder())
+    search.hybrid_search("vehicle", 5, embedder=FakeEmbedder(), sources=["codex"])
+    search.hybrid_search("vehicle", 100, embedder=FakeEmbedder(), projects=["fleet"])
+    # sqlite-vec は k が 4096 を超えるとエラーになるので、多めに取る分はそこで頭打ちにする
+    search.hybrid_search("vehicle", 400, embedder=FakeEmbedder(), sources=["codex"])
+    assert asked == [15, 200, 1500, 4096]
+    hits = search.hybrid_search("vehicle", 400, embedder=FakeEmbedder(), sources=["codex"])
+    assert [h["source"] for h in hits] == ["vec"]
+
+
+def test_scoped_search_falls_back_to_fts_when_vectors_are_unusable(db_env, monkeypatch):
+    _scoped_corpus(db_env)
+    monkeypatch.setitem(sys.modules, "sqlite_vec", None)
+    hits = search.hybrid_search("automobile repair", 5, embedder=FakeEmbedder(),
+                                sources=["codex"])
+    assert [(h["content"], h["source"]) for h in hits] == [("automobile repair notes", "fts")]

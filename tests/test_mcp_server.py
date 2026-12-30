@@ -71,7 +71,7 @@ def test_protocol_round_trip(mem):
             return tools, saved, found, short, bad
 
     tools, saved, found, short, bad = asyncio.run(scenario())
-    assert {t.name for t in tools.tools} == {"myak_search", "myak_save"}
+    assert {t.name for t in tools.tools} == {"myak_search", "myak_save", "myak_context"}
     assert not saved.is_error and "Saved to memory" in saved.content[0].text
     assert not found.is_error and "platypus" in found.content[0].text
     assert short.is_error and "Query too short" in short.content[0].text
@@ -110,3 +110,27 @@ def test_save_rejects_invalid_session_id(mem, sid):
 def test_save_memory_rejects_overlong_content_instead_of_truncating(mem):
     r = mcp_server.save_memory("z" * 5000, session_id="desktop-s")
     assert not r["saved"] and "too long" in r["reason"]
+
+
+def test_tool_descriptions_are_agent_neutral():
+    """説明文は特定のクライアント専用と読める書き方をしない (issue #20)。"""
+
+    async def scenario():
+        async with Client(mcp) as client:
+            return await client.list_tools()
+
+    tools = {t.name: t for t in asyncio.run(scenario()).tools}
+    for tool in tools.values():
+        assert "Claude" not in tool.description
+    assert "any agent" in tools["myak_search"].description
+    assert "myak_context" in tools["myak_search"].description
+    assert "any agent" in tools["myak_save"].description
+    assert set(tools["myak_search"].input_schema["properties"]) == {
+        "query", "limit", "source", "project"
+    }
+    assert tools["myak_search"].input_schema["required"] == ["query"]
+    assert set(tools["myak_context"].input_schema["properties"]) == {
+        "segment_id", "before", "after"
+    }
+    assert tools["myak_context"].input_schema["required"] == ["segment_id"]
+    assert "Claude Desktop" not in (mcp_server.__doc__ or "")

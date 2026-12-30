@@ -1,8 +1,12 @@
-"""The internal `segment_id` key on search results must never leak into public output.
+"""Where the `segment_id` of a search result shows up in public output, and where it must not.
 
 Public output = CLI plain / --hook / --codex formatting and MCP tool responses. These tests pin
-the exact bytes for a fixed corpus (not derived from the formatters) and check the key is only
-an internal addition to the result dicts.
+the exact bytes for a fixed corpus (not derived from the formatters).
+
+- CLI plain and MCP `myak_search` end each hit's header with `#<segment_id> (session: <id>)`,
+  the reference that `myak context` / MCP `myak_context` take (issue #20).
+- --hook and --codex output is injected into prompts and stays free of ids.
+- The internal key name `segment_id` itself never appears in any of them.
 """
 
 import asyncio
@@ -35,7 +39,8 @@ def corpus(db_env, day):
 
 
 def expected_plain(day):
-    return f"## Memory search: {QUERY}\n\n[{day} | beta | user | claude-code]\n{CONTENT}\n"
+    header = f"[{day} | beta | user | claude-code] #3 (session: {SESSION_B[:8]})"
+    return f"## Memory search: {QUERY}\n\n{header}\n{CONTENT}\n"
 
 
 def expected_codex(day):
@@ -74,9 +79,15 @@ def test_hybrid_results_carry_segment_id_for_vec_only_hits(corpus):
     assert hits[0]["segment_id"] == 1
 
 
-@pytest.mark.parametrize(
-    "formatter", [query.format_plain, query.format_hook, query.format_codex]
-)
+def test_plain_formatter_shows_the_reference_only_when_present(corpus, day):
+    with_id = query.search(QUERY, 5)
+    bare = [{k: v for k, v in r.items() if k not in ("segment_id", "session_id")} for r in with_id]
+    assert query.format_plain(with_id, QUERY) == expected_plain(day)
+    assert f"[{day} | beta | user | claude-code]\n" in query.format_plain(bare, QUERY)
+    assert "segment_id" not in query.format_plain(with_id, QUERY)
+
+
+@pytest.mark.parametrize("formatter", [query.format_hook, query.format_codex])
 def test_formatters_ignore_segment_id(corpus, formatter):
     with_id = query.search(QUERY, 5)
     without_id = [{k: v for k, v in r.items() if k != "segment_id"} for r in with_id]
@@ -117,7 +128,7 @@ def test_mcp_tool_response_is_byte_identical(corpus, day):
     assert "segment_id" not in out
 
 
-def test_mcp_protocol_response_has_no_segment_id(corpus, day):
+def test_mcp_protocol_response_is_byte_identical(corpus, day):
     async def scenario():
         async with Client(mcp_server.mcp) as client:
             return await client.call_tool("myak_search", {"query": QUERY})

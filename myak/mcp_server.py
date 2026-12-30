@@ -1,4 +1,4 @@
-"""myak MCP server — expose memory search and save to Claude Desktop."""
+"""myak MCP server — expose memory search, context lookup and save to any MCP client."""
 
 import logging
 import sys
@@ -8,7 +8,8 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from myak import __version__
-from myak.query import fetch_limit, filter_by_source, filter_hybrid, format_plain, search
+from myak.context import ContextError, format_context_plain, get_context
+from myak.query import filter_hybrid, format_plain, search
 from myak.save import (  # noqa: F401 - 後方互換の再エクスポート
     DESKTOP_SESSION_PREFIX,
     MAX_CONTENT_CHARS,
@@ -39,40 +40,78 @@ def _client_source(ctx):
     return source_from_client_name(name)
 
 
+def _search_scope(source, project):
+    """myak_search の絞り込み引数を search() のキーワード引数にする。未指定・空白だけは絞らない。"""
+    scope = {}
+    if source is not None and source.strip():
+        scope["sources"] = [source.strip().lower()]
+    if project is not None and project.strip():
+        scope["projects"] = [project.strip()]
+    return scope
+
+
 @mcp.tool(
     name="myak_search",
     description=(
-        "Search past conversation memories across Claude Code and Claude Desktop sessions. "
+        "Search past conversation memories recorded by any agent "
+        "(indexed session transcripts and memories saved over MCP or the CLI). "
         "Returns relevant snippets ranked by relevance and recency. "
-        "Use this to recall past decisions, discussions, code changes, and context."
+        "Use this to recall past decisions, discussions, code changes, and context. "
+        "Each hit's header carries a '#<id>'; pass that id to myak_context to read the "
+        "full text and the surrounding conversation."
     ),
 )
-def myak_search(query: str, limit: int = 5, source: str | None = None) -> str:
+def myak_search(
+    query: str, limit: int = 5, source: str | None = None, project: str | None = None
+) -> str:
     """query: search query (min 3 chars, Japanese or English). limit: 1-20, default 5.
 
-    source: optional filter by the agent that wrote the memory (e.g. claude-code, muse).
+    source: optional filter by the agent that wrote the memory (e.g. claude-code, codex).
+    project: optional filter by project; matches any part of the project path, ignoring case.
     """
     query = query.strip()
     if len(query) < 3:
         raise ToolError("Query too short (min 3 chars)")
     limit = max(1, min(limit, 20))
-    sources = None
-    if source is not None and source.strip():
-        sources = [source.strip().lower()]
-    fetch = fetch_limit(limit, bool(sources))
+    scope = _search_scope(source, project)
     try:
         try:
-            results = search(query, max_results=fetch, use_vec=True)
+            results = search(query, max_results=limit, use_vec=True, **scope)
         except Exception:
             logger.warning("hybrid search failed; falling back to FTS", exc_info=True)
-            results = search(query, max_results=fetch, use_vec=False)
+            results = search(query, max_results=limit, use_vec=False, **scope)
     except Exception as e:
         logger.exception("myak_search failed")
         raise ToolError(f"Search failed: {type(e).__name__}") from None
-    results = filter_hybrid(results, query)
-    if sources:
-        results = filter_by_source(results, sources)[:limit]
-    return format_plain(results, query)
+    return format_plain(filter_hybrid(results, query)[:limit], query)
+
+
+@mcp.tool(
+    name="myak_context",
+    description=(
+        "Read a memory in full together with the conversation around it. "
+        "Pass the '#<id>' of a myak_search hit; returns that segment and its neighbours "
+        "from the same session (untruncated, up to 4000 chars each), with the requested "
+        "segment marked '>>>'."
+    ),
+)
+def myak_context(segment_id: int, before: int = 2, after: int = 2) -> str:
+    """segment_id: the '#<id>' from a myak_search hit.
+
+    before / after: how many earlier / later segments to include (0-20, default 2 each).
+    """
+    if isinstance(segment_id, bool) or not isinstance(segment_id, int) or segment_id < 1:
+        raise ToolError("Invalid segment_id (use the #<id> from a myak_search hit)")
+    try:
+        ctx = get_context(segment_id, before=before, after=after)
+    except ContextError as e:
+        raise ToolError(str(e)) from None
+    except Exception as e:
+        logger.exception("myak_context failed")
+        raise ToolError(f"Context lookup failed: {type(e).__name__}") from None
+    if ctx is None:
+        raise ToolError(f"No segment with id {segment_id}")
+    return format_context_plain(ctx)
 
 
 @mcp.tool(
@@ -80,7 +119,7 @@ def myak_search(query: str, limit: int = 5, source: str | None = None) -> str:
     description=(
         "Save an important piece of information to long-term memory. "
         "Use this to persist key decisions, facts, user preferences, or conversation summaries "
-        "so they can be recalled in future sessions (both Claude Desktop and Claude Code). "
+        "so they can be recalled in future sessions by any agent that uses myak. "
         "Keep content concise and self-contained."
     ),
 )
