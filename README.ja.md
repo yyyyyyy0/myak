@@ -65,7 +65,7 @@ myak は検索機能付きの**生のアーカイブ**であり、要約ツー�
 
 - 生のスニペットではなく、圧縮・整理された要約がほしい。myak が注入するのは短い抜粋であり、セッションを物語として要約することはしません。
 - チームで、またはローカルの MCP サーバーを接続できずローカルコマンドも実行できないエージェントとメモリを共有したい。myak は設計上ローカルかつ単一ユーザー向けです。ホスト型のレイヤーはありません。
-- 何を覚えるかをエージェントに判断させたい。myak はノイズフィルタを通過したものをすべて記憶します。明示的なノートには `myak_save` がありますが、「重要な事実を自動で抽出する」ステップはありません。
+- 何を覚えるかをエージェントに判断させたい。myak はノイズフィルタを通過したものをすべて記憶します（50 文字未満の短い発言は除外されます）。明示的なノートには `myak_save` / `myak save`（10 文字から保存可）がありますが、「重要な事実を自動で抽出する」ステップはありません。
 - トランスクリプトに、平文でディスクに置きたくない秘密情報が含まれる。データベースは暗号化されていない SQLite です。
 
 ### 他のツールとの比較
@@ -257,7 +257,7 @@ myak clean-legacy
 | `myak reindex --full` | カーソルをリセットし、すべての取り込み元について backfill を再実行します。`--full` は必須です。 |
 | `myak install-hooks` | Claude Code 用のフックランチャーを書き出し、settings 用のスニペットを表示します。 |
 | `myak migrate-settings --mode {rewrite,remove} [--dry-run] [--path P] [--launcher L]` | Claude Code の `settings.json` 内の myak のエントリを編集します。`.bak` を書き出します。 |
-| `myak clean-legacy [--dry-run]` | UUID のない旧行にノイズフィルタを適用します。また、`Context handoff (full_thread_summary):` で始まるユーザー発言は UUID の有無を問わず削除します。`desktop-*` セッションと UUID が `save:` で始まる手動保存メモは対象外です。変更前にバックアップを作成します。 |
+| `myak clean-legacy [--dry-run]` | UUID のない旧行にノイズフィルタ（50 文字未満の削除を含む）を適用します。また、`Context handoff (full_thread_summary):` で始まるユーザー発言は UUID の有無を問わず削除します。`desktop-*` セッションと UUID が `save:` で始まる手動保存メモは対象外です。変更前にバックアップを作成します。 |
 | `myak redact-secrets [--dry-run]` | DB に保存済みの API キーやトークンを伏せ字にします（新しいセグメントは索引時に伏せ字化されます）。`bak-redact-*` バックアップには平文が残るので、確認後に削除してください。 |
 | `myak embed [--limit N] [--model M] [--rebuild]` | 未処理のセグメントを埋め込みます（`myak[vec]` が必要）。`--model` は既知のモデルのみ受け付けます。既存のインデックスを別のモデルに切り替えるには `--rebuild` が必要です。 |
 
@@ -370,7 +370,7 @@ SQLite は `journal_mode=DELETE` で動作するため、`-wal` / `-shm` ファ�
 - カーソル（パス、オフセット、サイズ、先頭 4KB のハッシュ）は、同期される DB ではなく `state.db` に保存されます。
 - カーソルがない場合、フィンガープリントが変わった場合、オフセットがサイズを超えた場合、またはオフセット直前のバイトが `\n` でない場合は、ファイル全体を再スキャンします。再スキャンで重複は発生しません。
 - 改行で終わっていない最終行は、次回の実行まで待ちます。`SessionEnd`、`index`、`backfill` は、パースできればその行を受け入れます。
-- ノイズは除外されます。対象は、system reminder、コマンドタグ（`local-command-caveat` を含む）、メタレコード、tool-result のみのターンです。`last_assistant_message` は保存されません。
+- ノイズは除外されます。対象は、system reminder、コマンドタグ（`local-command-caveat` を含む）、メタレコード、tool-result のみのターン、およびノイズ除去と秘密情報の伏せ字化後に 50 文字未満のユーザー/アシスタント発言（3 形式共通。ちょうど 50 文字は保存）です。`last_assistant_message` は保存されません。短い決定を残したいときは `myak_save` または `myak save`（10 文字から保存可）を使ってください。
 - どの形式でも、引き継ぎフィルタが除外するのは `Context handoff (full_thread_summary):` で始まるユーザー発言だけです。T3 Code のエージェントからの依頼、アシスタントの返答、文中の引用は残ります。
 - サブエージェントのトランスクリプトは、`agent_id` と `agent_type` を付けて親セッションの配下に保存されます。
 - Antigravity: `transcript.jsonl` の隣に `transcript_full.jsonl` があれば、そちらを使います。セッション ID は、フックが渡す会話 ID か、`brain/<conversation-id>/` のディレクトリ名です。ユーザーの依頼を包むシステム側のラッパーは取り除きます。行は `source=antigravity` で書き込まれます。

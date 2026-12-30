@@ -65,7 +65,7 @@ myak is a **raw archive with search**, not a summarizer. It stores what was actu
 
 - You want compressed, curated summaries instead of raw snippets. myak injects short excerpts; it does not distill a session into a narrative.
 - You need memory shared across a team, or with an agent that can neither attach a local MCP server nor run local commands. myak is local and single-user by design. There is no hosted layer.
-- You want the agent to decide what to remember. myak remembers everything that passes the noise filter; `myak_save` exists for explicit notes, but there is no automatic "extract the important facts" step.
+- You want the agent to decide what to remember. myak remembers everything that passes the noise filter (excluding turns under 50 characters); `myak_save` / `myak save` exists for explicit notes (from 10 characters), but there is no automatic "extract the important facts" step.
 - Your transcripts contain secrets you do not want on disk in plain text. The database is unencrypted SQLite.
 
 ### How it compares
@@ -257,7 +257,7 @@ All commands are subcommands of `myak`.
 | `myak reindex --full` | Reset cursors and re-run backfill for all sources. `--full` is required. |
 | `myak install-hooks` | Write the Claude Code hook launcher and print a settings snippet. |
 | `myak migrate-settings --mode {rewrite,remove} [--dry-run] [--path P] [--launcher L]` | Edit myak entries in Claude Code's `settings.json`. Writes a `.bak`. |
-| `myak clean-legacy [--dry-run]` | Apply noise filters to legacy rows without a UUID. Also remove user messages starting with `Context handoff (full_thread_summary):`, even if they have a UUID. Skip `desktop-*` sessions and all `save:` memories. A backup is made before changes. |
+| `myak clean-legacy [--dry-run]` | Apply noise filters (including the 50-character minimum) to legacy rows without a UUID. Also remove user messages starting with `Context handoff (full_thread_summary):`, even if they have a UUID. Skip `desktop-*` sessions and all `save:` memories. A backup is made before changes. |
 | `myak redact-secrets [--dry-run]` | Redact API keys and tokens already stored in the database (new segments are redacted at index time). Writes a `bak-redact-*` backup that still holds the plaintext: delete it once verified. |
 | `myak embed [--limit N] [--model M] [--rebuild]` | Embed pending segments (needs `myak[vec]`). `--model` accepts known models only; switching an existing index to another model requires `--rebuild`. |
 
@@ -370,7 +370,7 @@ Hooks never migrate. On an older schema they log once and exit 0. Code refuses t
 - Cursors (path, offset, size, first-4KB hash) live in `state.db`, not in the synced DB.
 - A file is fully rescanned when there is no cursor, the fingerprint changed, the offset exceeds the size, or the byte before the offset is not `\n`. Rescans add no duplicates.
 - An unterminated last line waits for the next run. `SessionEnd`, `index` and `backfill` accept it if it parses.
-- Noise is dropped: system reminders, command tags (including `local-command-caveat`), meta records, tool-result-only turns. `last_assistant_message` is not stored.
+- Noise is dropped: system reminders, command tags (including `local-command-caveat`), meta records, tool-result-only turns, and user/assistant messages under 50 characters (counted after noise stripping and secret redaction across all three formats; 50 characters exactly is kept). `last_assistant_message` is not stored; use `myak_save` or `myak save` (minimum 10 characters) when you want to keep a short decision.
 - In all formats, the handoff filter drops only user messages starting with `Context handoff (full_thread_summary):`. It keeps T3 Code agent requests, assistant replies and inline quotations.
 - Subagent transcripts are stored under the parent session with `agent_id` and `agent_type`.
 - Antigravity: `transcript_full.jsonl` is used when it sits next to `transcript.jsonl`. The session id is the conversation id from the hook, or the `brain/<conversation-id>/` directory name. System wrappers around the user's request are stripped. Rows are written with `source=antigravity`.
