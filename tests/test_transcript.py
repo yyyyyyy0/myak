@@ -300,6 +300,15 @@ def test_handoff_only_at_start_after_cleaning(prefix, role):
     assert transcript.is_handoff_noise(" \n\t" + body)
     assert record_to_segment(_rec("<system-reminder>x</system-reminder>\n" + body)) is None
     msg = {"role": role, "content": "\x01 " + body}
-    assert record_to_segment(_rec("", type=role, message=msg)) is None
+    result = record_to_segment(_rec("", type=role, message=msg))
+    if role == "user":
+        assert result is None
+    else:
+        assert result["content"] == body.strip()
     msg["content"] = "これは通常の会話での引用です。\n" + body
     assert record_to_segment(_rec("", type=role, message=msg))["content"] == msg["content"]
+
+
+def test_t3_request_is_kept():
+    body = '[T3 Code: the agent in T3 thread "abc" sent this message, not the user.]\n' + LONG * 4
+    assert record_to_segment(_rec(body))["content"] == body.strip()

@@ -64,9 +64,8 @@ def build_parser():
     mig = sub.add_parser("migrate", help="Migrate the database schema (explicit only)")
     mig.add_argument("--dry-run", action="store_true", help="Print version and counts only")
 
-    cl = sub.add_parser(
-        "clean-legacy", help="Apply noise filters retroactively to legacy (uuid-less) rows"
-    )
+    cleanup_help = "Filter uuid-less legacy rows and remove auto-generated user handoff summaries"
+    cl = sub.add_parser("clean-legacy", help=cleanup_help, description=cleanup_help)
     cl.add_argument("--dry-run", action="store_true", help="Print counts and examples only")
 
     rs = sub.add_parser(

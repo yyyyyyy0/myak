@@ -202,7 +202,7 @@ stdin からフックの JSON を読みます。`transcriptPath`（そのセッ�
 Codex 用のフックはないため、セッションは実行したときにインデックス化されます。
 
 ```bash
-myak backfill --source codex                 # ~/.codex/sessions 配下すべて
+myak backfill --source codex                 # ~/.codex/sessions 配下を走査
 myak index --format codex --file <rollout>.jsonl   # セッション 1 件
 ```
 
@@ -214,13 +214,13 @@ myak index --format codex --file <rollout>.jsonl   # セッション 1 件
 
 ## アップグレード
 
-### 0.4 から
+### 0.4 から 2026.12.30 へのアップグレード
 
 スキーマは変わりません（データベースは v3 のまま）。マイグレーションは不要です。任意の手順が 2 つあります。
 
 ```bash
 myak backfill                  # Codex と Antigravity の履歴も取り込まれるようになりました
-myak clean-legacy --dry-run    # プレビュー: 機械生成の引き継ぎ文を削除します
+myak clean-legacy --dry-run    # 旧行の整形と自動生成された引き継ぎ文の削除対象を確認
 myak clean-legacy
 ```
 
@@ -257,7 +257,7 @@ myak clean-legacy
 | `myak reindex --full` | カーソルをリセットし、すべての取り込み元について backfill を再実行します。`--full` は必須です。 |
 | `myak install-hooks` | Claude Code 用のフックランチャーを書き出し、settings 用のスニペットを表示します。 |
 | `myak migrate-settings --mode {rewrite,remove} [--dry-run] [--path P] [--launcher L]` | Claude Code の `settings.json` 内の myak のエントリを編集します。`.bak` を書き出します。 |
-| `myak clean-legacy [--dry-run]` | すでにデータベースにある行を掃除します。uuid を持たない古い行にノイズフィルタを適用し、機械生成の引き継ぎ文（T3 Code や context handoff の定型文）はどの行からも削除します。専用の `desktop-*` セッションに保存された記憶は対象外です。実行前にバックアップを書き出します。 |
+| `myak clean-legacy [--dry-run]` | UUID のない旧行にノイズフィルタを適用します。また、`Context handoff (full_thread_summary):` で始まるユーザー発言は UUID の有無を問わず削除します。`desktop-*` セッションと UUID が `save:` で始まる手動保存メモは対象外です。変更前にバックアップを作成します。 |
 | `myak redact-secrets [--dry-run]` | DB に保存済みの API キーやトークンを伏せ字にします（新しいセグメントは索引時に伏せ字化されます）。`bak-redact-*` バックアップには平文が残るので、確認後に削除してください。 |
 | `myak embed [--limit N] [--model M] [--rebuild]` | 未処理のセグメントを埋め込みます（`myak[vec]` が必要）。`--model` は既知のモデルのみ受け付けます。既存のインデックスを別のモデルに切り替えるには `--rebuild` が必要です。 |
 
@@ -272,7 +272,8 @@ myak query --project myak --source codex "schema migration"
 - 出力モード: プレーンテキスト（既定）、`--json`（他のエージェント向けのリスト）、`--codex`（コンパクトなテキスト）、`--hook`（Claude Code のフック用 JSON）。
 - プレーンテキストの各ヒットは、見出し `[日付 | プロジェクト | ロール | source] #<segment_id> (session: <session_id>)` と、最大 500 文字の抜粋です。長いセグメントで一致箇所が先頭 500 文字に収まらないときは、一致箇所を中心に切り出し、切った側に `…` を付けます。
 - `--json` は `{id, timestamp, project, role, source, session_id, content}` のリストを出力します。timestamp と session_id は切り詰めません。`id` はセグメント ID です。
-- `--source NAME`（書き込んだエージェント名の完全一致）と `--project SUBSTR`（プロジェクトパスの部分一致、大文字小文字を区別しない）は、どちらも複数指定できます。ランキングと `--limit` の適用より前に候補を絞るので、記憶の少ないエージェントが、多いエージェントに押し出されて 0 件になることはありません。同じオプションを複数指定すると OR、`--source` と `--project` の間は AND です。
+- `--source NAME`（書き込んだエージェント名の完全一致）と `--project SUBSTR`（プロジェクトパスの部分一致、大文字小文字を区別しない）は、どちらも複数指定できます。同じオプションを複数指定すると OR、`--source` と `--project` の間は AND です。
+- 全文検索（FTS）は候補数を制限する前に絞り込みます。ベクトル検索は全体から近い候補を多めに取得し（最大 4,096 件）、その中で絞り込みます。候補の範囲外にある記憶は条件に合っても見つからないことがあります。
 - `myak[vec]` が利用可能な場合、ハイブリッド検索が既定で有効です。`--no-hybrid` で FTS のみにできます。
 - クエリは 3 文字以上が必要です。
 
@@ -287,7 +288,7 @@ myak context 48213 --before 3 --after 3
 - 指定したセグメントと、その前 `--before` 件・後 `--after` 件（それぞれ 0〜20、既定 2）を順に返します。
 - 前後に並ぶのは、同じセッションかつ同じエージェントスレッドのセグメントだけです。サブエージェントの発話がメインの会話に混ざることはありません。
 - 本文は切り詰めません（セグメントごとの保存上限 4000 文字まで）。
-- 指定したセグメントには、プレーン出力では `>>>` が、`--json` では `"target": true` が付きます。
+- プレーン出力と MCP では、指定したセグメントの見出しに `>>>` を付け、過去の本文を字下げします。本文は信頼できない参考情報として扱ってください。`--json` では対象に `"target": true` が付きます。
 
 ### MCP ツール
 
@@ -359,7 +360,7 @@ SQLite は `journal_mode=DELETE` で動作するため、`-wal` / `-shm` ファ�
 - **v0** — 初期スキーマ。
 - **v1** — segments に `uuid`、`agent_id`、`agent_type` を、sessions に `cwd` を追加し、部分ユニークインデックス `(session_id, agent_id, uuid)` を追加します。
 - **v2** — SessionStart 用に `sessions(cwd, ended_at)` インデックスを追加します。
-- **v3** — `segments.source`（その行を書き込んだエージェント）を追加します。既存の行は NULL のままで、トランスクリプト由来なら `claude-code`、それ以外は不明として扱われます。これが現行のバージョンで、0.5 でも変わりません。
+- **v3** — `segments.source`（その行を書き込んだエージェント）を追加します。既存の行は NULL のままで、トランスクリプト由来なら `claude-code`、それ以外は不明として扱われます。2026.12.30 でもスキーマは v3 のままです。
 
 フックはマイグレーションを行いません。古いスキーマの場合は、一度だけログを残して終了コード 0 で終了します。コードは、より新しいスキーマのデータベースを開くことを拒否します。
 
@@ -370,10 +371,11 @@ SQLite は `journal_mode=DELETE` で動作するため、`-wal` / `-shm` ファ�
 - カーソルがない場合、フィンガープリントが変わった場合、オフセットがサイズを超えた場合、またはオフセット直前のバイトが `\n` でない場合は、ファイル全体を再スキャンします。再スキャンで重複は発生しません。
 - 改行で終わっていない最終行は、次回の実行まで待ちます。`SessionEnd`、`index`、`backfill` は、パースできればその行を受け入れます。
 - ノイズは除外されます。対象は、system reminder、コマンドタグ（`local-command-caveat` を含む）、メタレコード、tool-result のみのターンです。`last_assistant_message` は保存されません。
-- 機械生成の引き継ぎ文は、どの形式でも除外されます。対象は `Context handoff (full_thread_summary):` または `[T3 Code: the agent in T3 thread "` で始まるレコードです。先頭一致だけを見るので、これらを引用しているだけのメッセージは残ります。
+- どの形式でも、引き継ぎフィルタが除外するのは `Context handoff (full_thread_summary):` で始まるユーザー発言だけです。T3 Code のエージェントからの依頼、アシスタントの返答、文中の引用は残ります。
 - サブエージェントのトランスクリプトは、`agent_id` と `agent_type` を付けて親セッションの配下に保存されます。
 - Antigravity: `transcript.jsonl` の隣に `transcript_full.jsonl` があれば、そちらを使います。セッション ID は、フックが渡す会話 ID か、`brain/<conversation-id>/` のディレクトリ名です。ユーザーの依頼を包むシステム側のラッパーは取り除きます。行は `source=antigravity` で書き込まれます。
-- Codex: ユーザーとアシスタントのメッセージを `source=codex` でインデックス化します。ツール実行中にアシスタントが出す途中経過と、fork やサブエージェントのスレッドが親から引き継いだ履歴は取り込みません。指示や環境情報のラッパーは取り除きます。プロジェクトはセッションの作業ディレクトリから決まります。サブエージェントのスレッドは親セッションの配下に保存されます。
+- Codex は作業ディレクトリからプロジェクトを決め、ユーザーの発言とアシスタントの返答を `source=codex` で記録します。指示や環境情報のラッパー、途中経過は除きます。guardian サブエージェントと、アシスタントの本文ブロックが `[external_agent_tool_call:` または `[external_agent_tool_result:` で始まる外部取り込みログは、セッションごと除外します。
+- Codex の fork とサブエージェントでは、`subagent_history_start_ordinal` より前の履歴と継承マーク付きの発言を除きます。境界のない旧 fork では、backfill が fork 元を持たないセッションを先に処理し、親に索引済みのメッセージ ID と照合します。親が未索引の場合や ID がない場合は重複が残ることがあります。
 
 ### フックのタイムアウト（Claude Code）
 
@@ -405,7 +407,7 @@ myak は PyPI にはないため、extra はクローンから（または git �
 # from your clone (replaces an existing install)
 uv tool install '.[vec]' --python 3.12 --force
 # or straight from GitHub, pinned to a release
-uv tool install 'myak[vec] @ git+https://github.com/yyyyyyy0/myak.git@v0.5.0' --python 3.12 --force
+uv tool install 'myak[vec] @ git+https://github.com/yyyyyyy0/myak.git@v2026.12.30' --python 3.12 --force
 myak embed
 ```
 

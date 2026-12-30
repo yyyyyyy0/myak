@@ -170,7 +170,7 @@ def record_to_segment(rec, session_id=None):
     else:
         return None
 
-    if is_handoff_noise(text):
+    if role == "user" and is_handoff_noise(text):
         return None
     text = redact(text[: MAX_CONTENT_LENGTH + REDACT_MARGIN])
     if len(text) < MIN_CONTENT_LENGTH:

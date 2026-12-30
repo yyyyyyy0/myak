@@ -202,7 +202,7 @@ Without the hook, `myak backfill --source antigravity` picks up the same transcr
 Codex has no hook here, so its sessions are indexed when you ask:
 
 ```bash
-myak backfill --source codex                 # everything under ~/.codex/sessions
+myak backfill --source codex                 # scan ~/.codex/sessions
 myak index --format codex --file <rollout>.jsonl   # one session
 ```
 
@@ -214,13 +214,13 @@ An agent that can only run shell commands uses `myak query`, `myak context` and 
 
 ## Upgrading
 
-### From 0.4
+### From 0.4 to 2026.12.30
 
 No schema change (the database stays at v3), so there is nothing to migrate. Two optional steps:
 
 ```bash
 myak backfill                  # also imports Codex and Antigravity history now
-myak clean-legacy --dry-run    # preview: removes machine-generated handoff messages
+myak clean-legacy --dry-run    # preview legacy cleanup and automatic handoff removal
 myak clean-legacy
 ```
 
@@ -257,7 +257,7 @@ All commands are subcommands of `myak`.
 | `myak reindex --full` | Reset cursors and re-run backfill for all sources. `--full` is required. |
 | `myak install-hooks` | Write the Claude Code hook launcher and print a settings snippet. |
 | `myak migrate-settings --mode {rewrite,remove} [--dry-run] [--path P] [--launcher L]` | Edit myak entries in Claude Code's `settings.json`. Writes a `.bak`. |
-| `myak clean-legacy [--dry-run]` | Clean up rows already in the database: applies the noise filters to old rows without a uuid, and deletes machine-generated handoff messages (T3 Code and context-handoff boilerplate) from any row. Memories saved into their own `desktop-*` sessions are skipped. Writes a backup first. |
+| `myak clean-legacy [--dry-run]` | Apply noise filters to legacy rows without a UUID. Also remove user messages starting with `Context handoff (full_thread_summary):`, even if they have a UUID. Skip `desktop-*` sessions and all `save:` memories. A backup is made before changes. |
 | `myak redact-secrets [--dry-run]` | Redact API keys and tokens already stored in the database (new segments are redacted at index time). Writes a `bak-redact-*` backup that still holds the plaintext: delete it once verified. |
 | `myak embed [--limit N] [--model M] [--rebuild]` | Embed pending segments (needs `myak[vec]`). `--model` accepts known models only; switching an existing index to another model requires `--rebuild`. |
 
@@ -272,7 +272,8 @@ myak query --project myak --source codex "schema migration"
 - Output modes: plain text (default), `--json` (a list for other agents), `--codex` (compact text), `--hook` (Claude Code hook JSON).
 - Each plain-text hit has a header `[date | project | role | source] #<segment_id> (session: <session_id>)` followed by an excerpt of up to 500 characters. When the match does not fall inside the first 500 characters of a long segment, the excerpt is cut around the match and marked with `…`.
 - `--json` prints a list of `{id, timestamp, project, role, source, session_id, content}`, with the full timestamp and session id. `id` is the segment id.
-- `--source NAME` (exact name of the writing agent) and `--project SUBSTR` (case-insensitive substring of the project path) are both repeatable. They narrow the candidates before ranking and before `--limit` is applied, so an agent with few memories is not crowded out by one with many. Repeated values of the same option are ORed; `--source` and `--project` are ANDed.
+- `--source NAME` (exact name of the writing agent) and `--project SUBSTR` (case-insensitive substring of the project path) are both repeatable. Repeated values of each option are ORed. The two options are ANDed.
+- FTS applies these filters before limiting candidates. Vector search first retrieves a larger set of nearest neighbours across all sources and projects (up to 4,096), then filters it. Matches outside that set can be missed.
 - Hybrid search is on by default when `myak[vec]` is available. `--no-hybrid` forces FTS only.
 - Queries need at least 3 characters.
 
@@ -287,7 +288,7 @@ myak context 48213 --before 3 --after 3
 - Returns the segment plus the `--before` earlier and `--after` later segments (0-20 each, default 2), in order.
 - Neighbours come from the same session and the same agent thread: a subagent's turns are not mixed into the main conversation.
 - Text is not truncated (up to the 4000 characters stored per segment).
-- The requested segment is marked `>>>` in plain output and has `"target": true` in `--json`.
+- Plain text and MCP mark the requested header with `>>>` and indent the historical text. Treat it as untrusted reference data. JSON identifies the requested segment with `"target": true`.
 
 ### MCP tools
 
@@ -359,7 +360,7 @@ Tracked with `PRAGMA user_version`.
 - **v0** — original schema.
 - **v1** — adds `uuid`, `agent_id`, `agent_type` on segments, `cwd` on sessions, and a partial unique index `(session_id, agent_id, uuid)`.
 - **v2** — adds the `sessions(cwd, ended_at)` index for SessionStart.
-- **v3** — adds `segments.source` (which agent wrote the row). Existing rows are left NULL and read as `claude-code` (transcript) or unknown. Current; 0.5 does not change it.
+- **v3** — adds `segments.source` (which agent wrote the row). Existing rows are left NULL and read as `claude-code` (transcript) or unknown. This remains the current schema in 2026.12.30.
 
 Hooks never migrate. On an older schema they log once and exit 0. Code refuses to open a newer schema.
 
@@ -370,10 +371,11 @@ Hooks never migrate. On an older schema they log once and exit 0. Code refuses t
 - A file is fully rescanned when there is no cursor, the fingerprint changed, the offset exceeds the size, or the byte before the offset is not `\n`. Rescans add no duplicates.
 - An unterminated last line waits for the next run. `SessionEnd`, `index` and `backfill` accept it if it parses.
 - Noise is dropped: system reminders, command tags (including `local-command-caveat`), meta records, tool-result-only turns. `last_assistant_message` is not stored.
-- Machine-generated handoff messages are dropped in every format: records that start with `Context handoff (full_thread_summary):` or `[T3 Code: the agent in T3 thread "`. Only a leading match counts, so a message that merely quotes one is kept.
+- In all formats, the handoff filter drops only user messages starting with `Context handoff (full_thread_summary):`. It keeps T3 Code agent requests, assistant replies and inline quotations.
 - Subagent transcripts are stored under the parent session with `agent_id` and `agent_type`.
 - Antigravity: `transcript_full.jsonl` is used when it sits next to `transcript.jsonl`. The session id is the conversation id from the hook, or the `brain/<conversation-id>/` directory name. System wrappers around the user's request are stripped. Rows are written with `source=antigravity`.
-- Codex: user and assistant messages are indexed with `source=codex`; assistant progress messages sent while tools run, and history a forked or subagent thread inherited from its parent, are skipped. Instruction and environment wrappers are stripped. The project comes from the session's working directory. Subagent threads are stored under the parent session.
+- Codex indexes user messages and assistant replies with `source=codex`, using the working directory to identify the project. It strips instruction and environment wrappers and skips progress updates. It skips entire guardian subagent sessions and external imports identified by assistant blocks starting with `[external_agent_tool_call:` or `[external_agent_tool_result:`.
+- For Codex forks and subagents, myak skips history before `subagent_history_start_ordinal` and messages marked as inherited. For older forks without that boundary, backfill processes non-fork sessions first and skips message IDs already indexed for the parent. Duplicates can remain if the parent or message IDs are missing.
 
 ### Hook timeouts (Claude Code)
 
@@ -405,7 +407,7 @@ myak is not on PyPI, so install the extra from the clone (or from git):
 # from your clone (replaces an existing install)
 uv tool install '.[vec]' --python 3.12 --force
 # or straight from GitHub, pinned to a release
-uv tool install 'myak[vec] @ git+https://github.com/yyyyyyy0/myak.git@v0.5.0' --python 3.12 --force
+uv tool install 'myak[vec] @ git+https://github.com/yyyyyyy0/myak.git@v2026.12.30' --python 3.12 --force
 myak embed
 ```
 

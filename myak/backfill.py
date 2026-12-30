@@ -74,16 +74,24 @@ def _antigravity_transcripts(conn, project_filter):
 
 
 def _codex_transcripts(project_filter):
+    forks = []
     for path in _jsonl_files(config.CODEX_SESSIONS_DIR):
+        try:
+            meta = transcript_codex.read_session_meta(path)
+        except OSError:
+            continue
         if project_filter:
-            try:
-                cwd = transcript_codex.read_session_meta(path).get("cwd") or ""
-            except OSError:
-                continue
+            cwd = meta.get("cwd") or ""
             slug = codex_project_slug(cwd)
             if project_filter not in slug and project_filter not in cwd:
                 continue
-        yield path, None  # プロジェクト名は index_session で cwd から決定する
+        # 境界情報のない旧 fork は、索引済みの親のメッセージ ID と照合する。
+        if meta.get("forked_from_id"):
+            forks.append(path)
+        else:
+            yield path, None
+    for path in forks:
+        yield path, None
 
 
 def backfill(project_filter=None, rebuild_fts=False, source="all"):

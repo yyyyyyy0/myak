@@ -133,12 +133,19 @@ def excerpt(text, query, width):
     lower = text.lower()
     hits = []
     for term in fts_terms(query) or [query.strip()]:
-        pos = lower.find(term.lower()) if term else -1
+        needle = term.lower()
+        pos = lower.find(needle) if needle else -1
         if pos >= 0:
-            hits.append((pos, len(term)))
+            hits.append((pos, len(needle)))
     if not hits:
         return text[:width]
     pos, length = min(hits)
+    if len(lower) != len(text):
+        # İ → i + 結合点など、展開後の一致範囲を元の文字位置に戻す。
+        indices = [i for i, char in enumerate(text) for _ in char.lower()]
+        start = indices[pos]
+        length = indices[pos + length - 1] + 1 - start
+        pos = start
     if pos + length <= width:
         return text[:width]
     body = width - 2  # 前後の … の分

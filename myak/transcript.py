@@ -13,10 +13,7 @@ from myak.redact import redact
 # 切り詰め前に伏せ字化する範囲の余白 (境界を跨ぐトークンを部分的に残さないため)
 REDACT_MARGIN = 1000
 
-HANDOFF_NOISE_PREFIXES = (
-    "Context handoff (full_thread_summary):",
-    '[T3 Code: the agent in T3 thread "',
-)
+HANDOFF_NOISE_PREFIXES = ("Context handoff (full_thread_summary):",)
 
 # <tag>...</tag> ブロックを除去し、周囲のテキストは残す
 NOISE_TAGS = ("system-reminder", "task-notification", "side-sessions-event")
@@ -152,7 +149,7 @@ def record_to_segment(rec):
         return None
 
     text = clean_text(text, role)
-    if is_handoff_noise(text):
+    if role == "user" and is_handoff_noise(text):
         return None
     text = redact(text[: MAX_CONTENT_LENGTH + REDACT_MARGIN])
     if len(text) < MIN_CONTENT_LENGTH:

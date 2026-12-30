@@ -80,17 +80,16 @@ def test_user_wrappers_and_separate_blocks():
     assert codex.record_to_segment(message(body=mention), "s")["content"] == mention
 
 
-@pytest.mark.parametrize("prefix", [
-    "Context handoff (full_thread_summary):", '[T3 Code: the agent in T3 thread "',
-])
-def test_handoff_after_wrappers_and_cleaning(prefix):
-    body = prefix + BODY
+def test_handoff_after_wrappers_and_cleaning():
+    body = "Context handoff (full_thread_summary):" + BODY
     wrapped = f"<environment_context>{BODY}</environment_context><user_request>"
     assert codex.record_to_segment(message(body=wrapped + "\x01 " + body + "</user_request>"),
                                    "s") is None
-    assert codex.record_to_segment(message("assistant", body), "s") is None
+    assert codex.record_to_segment(message("assistant", body), "s")["content"] == body
     quoted = BODY + "\n" + body
     assert codex.record_to_segment(message(body=quoted), "s")["content"] == quoted
+    request = '[T3 Code: the agent in T3 thread "a" sent this message, not the user.]\n' + BODY * 4
+    assert codex.record_to_segment(message(body=request), "s")["content"] == request
 
 
 def test_redaction_before_length_limits():
@@ -214,3 +213,92 @@ def test_codex_does_not_replace_unrelated_legacy_rows(env):
     assert env.conn.execute("SELECT uuid FROM segments ORDER BY id").fetchall() == [
         (None,), ("codex:shared:m",),
     ]
+
+
+@pytest.mark.parametrize("marker", ["[external_agent_tool_call:", "[external_agent_tool_result:"])
+def test_imported_session_is_skipped_even_after_an_incremental_append(env, marker):
+    tool = message("assistant", "  " + marker + BODY, phase=None)
+    assert codex.record_to_segment(tool, "s") is None
+    path = write(env.tmp / "import.jsonl", [
+        meta(id="import"), *[message(id=str(i)) for i in range(30)], tool, message(id="tail"),
+    ])
+    end = path.stat().st_size
+    assert codex.extract_segments(path) == ([], end)
+    assert indexer.index_session(env.conn, path, fmt="codex") == 0
+    append(path, [message(id="appended")])
+    assert codex.extract_segments(path, end) == ([], path.stat().st_size)
+    assert indexer.index_session(env.conn, path, fmt="codex") == 0
+    assert not env.conn.execute("SELECT * FROM sessions").fetchall()
+
+
+def test_quoting_an_external_marker_does_not_exclude_native_session(tmp_path):
+    marker = "[external_agent_tool_call: foo]"
+    path = write(tmp_path / "native.jsonl", [
+        meta(id="native"), message(body=marker + BODY), message("assistant", BODY + marker),
+    ])
+    segments, end = codex.extract_segments(path)
+    assert len(segments) == 2
+    append(path, [message(id="after")])
+    assert codex.extract_segments(path, end)[0][0]["uuid"] == "codex:native:after"
+
+
+@pytest.mark.parametrize("source", [
+    {"subagent": {"other": "guardian"}}, {"subagent": "guardian"},
+    {"subagent": {"thread_spawn": {"parent_thread_id": "parent", "agent_role": "guardian"}}},
+])
+def test_guardian_does_not_copy_parent_messages(env, source):
+    path = write(env.tmp / "guardian.jsonl", [
+        meta(id="guardian", source=source), meta(id="parent"), message(), message("assistant"),
+    ])
+    assert codex.extract_segments(path) == ([], path.stat().st_size)
+    assert indexer.index_session(env.conn, path, fmt="codex") == 0
+    assert env.conn.execute("SELECT COUNT(*) FROM segments").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("opening", [
+    "local-command-stdout", "local-command-stderr", "local-command-caveat", "command-name",
+    "command-message", "turn_aborted", "realtime_delegation", 'wake reason="scheduled"',
+    "send_user_message_question_answer", "ci-monitor-event",
+])
+def test_user_machine_wrappers_preserve_following_request(opening):
+    tag = opening.split()[0]
+    noise = f"<{opening}>{BODY}</{tag}>"
+    assert codex.record_to_segment(message(body="  " + noise), "s") is None
+    assert codex.record_to_segment(message(body=f"<{opening}>" + BODY), "s") is None
+    assert codex.record_to_segment(message(body=noise + "\n" + BODY), "s")["content"] == BODY
+    assert codex.record_to_segment(message("assistant", noise), "s")["content"] == noise
+
+
+def test_historical_user_block_and_literal_tag_mentions():
+    history = "[Historical user; previous context] " + BODY
+    assert codex.record_to_segment(message(body=history), "s") is None
+    request = "Please explain <wake> and <turn_aborted> in this example. " + BODY
+    rec = message(content=[{"type": "input_text", "text": part} for part in (history, request)])
+    assert codex.record_to_segment(rec, "s")["content"] == request
+
+
+@pytest.mark.parametrize("bad", [
+    None, 123, "../../../x", "/tmp/evil", "2026-02-30T20:00:00Z", "2026-12-30/12:00:00",
+    "2026-12-30T12:00:00../", "2026-12-30", "not a date",
+])
+def test_invalid_timestamp_is_blank(bad):
+    assert codex.record_to_segment({**message(), "timestamp": bad}, "s")["timestamp"] == ""
+
+
+def test_timestamp_keeps_iso_fraction_and_offset():
+    timestamp = "2026-12-30T12:34:56.789+09:00"
+    rec = {**message(), "timestamp": timestamp}
+    assert codex.record_to_segment(rec, "s")["timestamp"] == timestamp
+
+
+def test_incremental_import_detection_handles_broken_lines_and_json_escapes(tmp_path):
+    path = write(tmp_path / "import.jsonl", [
+        meta(id="import"), message("assistant", "[external_agent_tool_call: foo]"),
+    ])
+    path.write_bytes(
+        b"broken [external_agent_tool_call:\n"
+        + path.read_bytes().replace(b"[external", b"\\u005bexternal")
+    )
+    end = path.stat().st_size
+    append(path, [message()])
+    assert codex.extract_segments(path, end) == ([], path.stat().st_size)

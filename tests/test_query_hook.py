@@ -436,6 +436,11 @@ def test_search_unexpected_error_propagates(db_env, monkeypatch):
 
 
 class TestExcerpt:
+    def test_unicode_lowercase_expansion_keeps_the_original_match(self):
+        text = "İ" * 600 + "xyz" + "q" * 950
+        snippet = self._excerpt(text, "xyz", 500)
+        assert "xyz" in snippet and len(snippet) <= 500
+
     def _excerpt(self, text, q, width=40):
         from myak.query import excerpt
 

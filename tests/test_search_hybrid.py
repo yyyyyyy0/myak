@@ -329,3 +329,28 @@ def test_scoped_search_falls_back_to_fts_when_vectors_are_unusable(db_env, monke
     hits = search.hybrid_search("automobile repair", 5, embedder=FakeEmbedder(),
                                 sources=["codex"])
     assert [(h["content"], h["source"]) for h in hits] == [("automobile repair notes", "fts")]
+
+
+@pytest.mark.parametrize("sources", [None, ["codex"]])
+def test_large_limit_never_exceeds_sqlite_vec_max_k(db_env, monkeypatch, sources):
+    _scoped_corpus(db_env)
+    asked = []
+    real = vec.vector_candidates
+
+    def spy(conn, embedder, text, k):
+        asked.append(k)
+        return real(conn, embedder, text, k)
+
+    monkeypatch.setattr(vec, "vector_candidates", spy)
+    hits = search.hybrid_search("vehicle", 1366, embedder=FakeEmbedder(), sources=sources)
+    assert asked == [4096]
+    assert hits and all(hit["source"] == "vec" for hit in hits)
+
+
+def test_scoped_vectors_can_miss_a_match_beyond_the_candidate_cap(db_env, monkeypatch):
+    _scoped_corpus(db_env)
+    monkeypatch.setattr(search, "VEC_MAX_K", 40)
+    # 41 番目の codex 行は候補上限の外。語彙が一致する場合は FTS で見つかる。
+    assert not search.hybrid_search("vehicle", 5, embedder=FakeEmbedder(), sources=["codex"])
+    hits = search.hybrid_search("repair", 5, embedder=FakeEmbedder(), sources=["codex"])
+    assert [hit["agent_source"] for hit in hits] == ["codex"]

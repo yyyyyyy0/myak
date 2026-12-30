@@ -13,7 +13,8 @@ EXAMPLE_CHARS = 80
 _DROP_PREFIXES = tuple(f"<{t}>" for t in DROP_TAGS)
 _SCAN_SQL = (
     "SELECT id, session_id, role, content, uuid FROM segments "
-    "WHERE session_id NOT LIKE 'desktop-%'"
+    "WHERE session_id NOT LIKE 'desktop-%' "
+    "AND (uuid IS NULL OR substr(uuid, 1, 5) <> 'save:')"
 )
 
 
@@ -22,7 +23,7 @@ def classify(role, content):
     if role == "user" and content.lstrip().startswith(_DROP_PREFIXES):
         return "delete", None
     cleaned = clean_text(content, role)
-    if is_handoff_noise(cleaned) or len(cleaned) < MIN_CONTENT_LENGTH:
+    if (role == "user" and is_handoff_noise(cleaned)) or len(cleaned) < MIN_CONTENT_LENGTH:
         return "delete", None
     cleaned = cleaned[:MAX_CONTENT_LENGTH]
     if cleaned != content:
@@ -34,9 +35,11 @@ def _scan(conn):
     deletes, updates, examples = [], [], []
     sessions = set()
     for seg_id, sid, role, content, uuid in conn.execute(_SCAN_SQL):
+        if uuid and uuid.startswith("save:"):
+            continue
         if uuid is None:
             action, new = classify(role, content)
-        elif is_handoff_noise(content):
+        elif role == "user" and is_handoff_noise(content):
             action, new = "delete", None
         else:
             continue

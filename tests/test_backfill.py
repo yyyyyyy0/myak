@@ -240,3 +240,22 @@ def test_source_directories_and_files_do_not_follow_symlinks(env, tmp_path):
     assert backfill.backfill(source="antigravity") == 0
     assert backfill.backfill(source="codex") == 0
     assert indexed_rows() == [("antigravity", "safe", "antigravity", "ag:safe:9")]
+
+
+def test_codex_backfill_indexes_parent_first_and_skips_imports_and_guardian(env):
+    from tests.idx_helpers import write
+    from tests.test_transcript_codex import message, meta
+
+    root = config.CODEX_SESSIONS_DIR
+    write(root / "a-child.jsonl", [
+        meta(id="child", forked_from_id="parent"), message(id="shared"), message(id="new"),
+    ])
+    write(root / "b-import.jsonl", [
+        meta(id="import"), message(), message("assistant", "[external_agent_tool_result: foo]"),
+    ])
+    write(root / "c-guardian.jsonl", [
+        meta(id="guardian", source={"subagent": {"other": "guardian"}}), message(),
+    ])
+    write(root / "z-parent.jsonl", [meta(id="parent"), message(id="shared")])
+    assert backfill.backfill(source="codex") == 0
+    assert [r[3] for r in indexed_rows()] == ["codex:child:new", "codex:parent:shared"]

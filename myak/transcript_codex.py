@@ -1,15 +1,30 @@
 """Codex rollout (JSONL) の純粋なパーサ。DB には触れない。"""
 
+import json
 import re
+from datetime import datetime
 from itertools import islice
 from pathlib import Path
 
 from myak.config import MAX_CONTENT_LENGTH, MIN_CONTENT_LENGTH
 from myak.redact import redact
-from myak.transcript import REDACT_MARGIN, clean_text, is_handoff_noise, iter_records_with_start
+from myak.transcript import (
+    DROP_TAGS,
+    REDACT_MARGIN,
+    clean_text,
+    is_handoff_noise,
+    iter_records_with_start,
+)
 from myak.transcript_antigravity import REQUEST_TAGS, WRAPPER_TAGS, strip_wrapper
 
 _AGENTS_HEADER = re.compile(r"^\s*# AGENTS\.md instructions[^\n]*\n(?=\s*<INSTRUCTIONS>)")
+
+_EXTERNAL_PREFIXES = ("[external_agent_tool_call:", "[external_agent_tool_result:")
+_USER_NOISE_TAGS = (
+    *DROP_TAGS, "turn_aborted", "realtime_delegation", "wake", "ci-monitor-event",
+    r"send_user_message_question_[\w.-]+",
+)
+_USER_NOISE = re.compile(r"<(" + "|".join(_USER_NOISE_TAGS) + r")(?=[\s/>]|$)")
 
 
 def _string(value):
@@ -46,6 +61,59 @@ def read_session_meta(path):
     return {}
 
 
+def _is_guardian(meta):
+    subagent = _dict(meta.get("source")).get("subagent")
+    return (
+        subagent == "guardian" or _dict(subagent).get("other") == "guardian"
+        or (meta.get("is_subagent") and meta.get("agent_role") == "guardian")
+    )
+
+
+def _external_message(rec):
+    payload = _dict(rec.get("payload"))
+    content = payload.get("content")
+    return (
+        rec.get("type") == "response_item" and payload.get("type") == "message"
+        and payload.get("role") == "assistant" and isinstance(content, list)
+        and any(
+            (_string(_dict(block).get("text")) or "").lstrip().startswith(_EXTERNAL_PREFIXES)
+            for block in content
+        )
+    )
+
+
+def _imported_prefix(path, remaining):
+    """増分読み込み時も既読部分の取り込みマーカーを確認。引用だけでは除外しない。"""
+    with open(path, "rb") as f:
+        for line in f:
+            remaining -= len(line)
+            if remaining < 0:
+                break
+            # ASCII 文字も JSON の Unicode エスケープで記録されることがある。
+            if b"[external_agent_tool_" not in line and b"\\u00" not in line:
+                continue
+            try:
+                rec = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(rec, dict) and _external_message(rec):
+                return True
+    return False
+
+
+def _timestamp(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?)?"
+        r"(?:Z|[+-][0-9]{2}:?[0-9]{2})?", value
+    ):
+        return ""
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return ""
+    return value
+
+
 def _user_text(text):
     text = _AGENTS_HEADER.sub("", text)
     for tag in ("environment_context", "INSTRUCTIONS", "AGENTS.md", *WRAPPER_TAGS):
@@ -57,7 +125,14 @@ def _user_text(text):
         if text.startswith(opening) and closing in text:
             body, _, tail = text[len(opening):].rpartition(closing)
             text = body + tail
-    return text
+    text = clean_text(text, "user")
+    # 閉じたラッパーの後ろの依頼は残し、閉じタグのない機械生成ブロックは捨てる。
+    while match := _USER_NOISE.match(text):
+        _, closing, tail = text.partition(f"</{match[1]}>")
+        if not closing:
+            return ""
+        text = tail.lstrip()
+    return "" if text.startswith("[Historical user;") else text
 
 
 def _history_end(path, boundary):
@@ -74,7 +149,9 @@ def record_to_segment(rec, session_id):
     if payload.get("type") != "message" or role not in ("user", "assistant"):
         return None
     # 旧ログには phase が無い。現行ログではツール実行中の途中経過を除く。
-    if role == "assistant" and payload.get("phase") not in (None, "final_answer"):
+    if role == "assistant" and (
+        payload.get("phase") not in (None, "final_answer") or _external_message(rec)
+    ):
         return None
     content = payload.get("content")
     if not isinstance(content, list):
@@ -89,7 +166,7 @@ def record_to_segment(rec, session_id):
             if text.strip():
                 parts.append(text.strip())
     text = clean_text("\n".join(parts), role)
-    if is_handoff_noise(text):
+    if role == "user" and is_handoff_noise(text):
         return None
     text = redact(text[: MAX_CONTENT_LENGTH + REDACT_MARGIN])
     if len(text) < MIN_CONTENT_LENGTH:
@@ -99,7 +176,7 @@ def record_to_segment(rec, session_id):
         "uuid": f"codex:{session_id}:{msg_id}" if msg_id else None,
         "role": role,
         "content": text[:MAX_CONTENT_LENGTH],
-        "timestamp": _string(rec.get("timestamp")) or "",
+        "timestamp": _timestamp(rec.get("timestamp")),
     }
 
 
@@ -107,13 +184,20 @@ def extract_segments(path, start_offset=0, final=False, session_id=None, *, meta
     """増分読み込みでも先頭のメタ情報から、親から継承した履歴の範囲を判定する。"""
     if meta is None:
         meta = read_session_meta(path)
-    session_id = session_id or meta.get("session_id") or Path(path).stem
+    path = Path(path)
+    size = path.stat().st_size
+    if _is_guardian(meta) or (0 < start_offset < size and _imported_prefix(path, start_offset)):
+        return [], size
+    session_id = session_id or meta.get("session_id") or path.stem
     boundary = meta.get("subagent_history_start_ordinal")
     history_end = None
     segments = []
     offset = start_offset
     for rec, start, end in iter_records_with_start(path, start_offset, final):
         offset = end
+        # マーカーが後半や継承履歴にあっても、それまでに集めた会話ごと除外する。
+        if _external_message(rec):
+            return [], size
         ordinal = rec.get("ordinal")
         if boundary:
             if type(ordinal) is int:

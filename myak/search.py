@@ -25,7 +25,7 @@ RRF_K = 60
 # 上限は sqlite-vec が KNN の k に許す最大値で、超えると検索自体がエラーになる。
 VEC_SCOPE_OVERFETCH = 5
 VEC_SCOPE_MIN = 200
-VEC_SCOPE_MAX = 4096
+VEC_MAX_K = 4096
 
 # 書き込み元が claude-code の行。source が空の旧データは uuid から推定する
 # (myak.source.derive_legacy_source と同じ規則: `save:` で始まる uuid 以外は claude-code)。
@@ -212,10 +212,8 @@ def _vector_hits(conn, query, k, embedder, sources=None, projects=None):
     try:
         embedder = embedder or _default_embedder()
         scope = _scope(conn, sources, projects)
-        fetch = k
-        if scope is not None:
-            wider = min(max(k * VEC_SCOPE_OVERFETCH, VEC_SCOPE_MIN), VEC_SCOPE_MAX)
-            fetch = max(k, wider)
+        wider = max(k * VEC_SCOPE_OVERFETCH, VEC_SCOPE_MIN) if scope is not None else 0
+        fetch = min(max(k, wider), VEC_MAX_K)
         hits = vec.vector_candidates(conn, embedder, query, fetch)
         hits = [(sid, dist) for sid, dist in hits if dist <= config.VEC_MAX_DISTANCE]
         if scope is not None:
