@@ -5,7 +5,7 @@
     {
       "name": "myak",
       "source": "./",
-      "description": "Persistent memory for Claude Code sessions (hooks, MCP server, recall skill)."
+      "description": "Claude Code plugin for myak, a local memory shared across AI agents (auto-index and recall hooks, MCP server, recall skill)."
     }
   ]
 }
