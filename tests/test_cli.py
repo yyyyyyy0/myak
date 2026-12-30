@@ -410,3 +410,16 @@ def test_migrate_moves_v1_to_v2(env, capsys):
     c = sqlite3.connect(str(env.db_path))
     assert c.execute("PRAGMA user_version").fetchone()[0] == 3
     c.close()
+
+
+def test_help_text_is_agent_neutral(capsys):
+    """説明文は特定のエージェント専用と読める書き方をしない (issue #20)。"""
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "Local persistent memory for AI agents" in out
+    assert "Run an agent hook handler" in out
+    assert "Save a memory from any agent or script" in out
+    assert "context" in out and "Show a search hit in full" in out
+    for narrow in ("for Claude Code", "Claude Code hook", "such as Muse"):
+        assert narrow not in out

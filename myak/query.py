@@ -51,8 +51,8 @@ def _normalize_tokens(query):
     return unique
 
 
-def tokenize_query(query):
-    """長いクエリを FTS5 trigram 向けに OR 結合のトークンに分割する。"""
+def fts_terms(query):
+    """FTS5 の MATCH に渡す語のリスト (最大 5 個)。空なら語に分けられなかった。"""
     tokens = _normalize_tokens(query)
     if len(tokens) < 2 and len(query) >= 6:
         tokens = []
@@ -61,9 +61,15 @@ def tokenize_query(query):
             chunk = clean_q[i:i + 4]
             if len(chunk) >= 3:
                 tokens.append(chunk)
+    return tokens[:5]
+
+
+def tokenize_query(query):
+    """長いクエリを FTS5 trigram 向けに OR 結合のトークンに分割する。"""
+    tokens = fts_terms(query)
     if not tokens:
         return query
-    return " OR ".join(f'"{t}"' for t in tokens[:5])
+    return " OR ".join(f'"{t}"' for t in tokens)
 
 
 def tokenize_query_terms(query):
@@ -115,13 +121,52 @@ def filter_results(results, tokens, *, hook_mode=False):
     return filtered
 
 
-def search(query, max_results=MAX_RESULTS, use_vec=False):
-    """検索 (薄いラッパー)。既定は FTS のみ (hook 経路)。use_vec=True でハイブリッド。"""
+def excerpt(text, query, width):
+    """text を width 字以内に収める。
+
+    長い本文で、クエリ語の最初の一致箇所が先頭 width 字に収まらないときだけ、その一致箇所を
+    中心に切り出し、切った側に … を付ける (… 込みで width 字以内)。短い本文、一致が無い本文、
+    一致が先頭 width 字に収まる本文は、先頭 width 字のまま。
+    """
+    if len(text) <= width:
+        return text
+    lower = text.lower()
+    hits = []
+    for term in fts_terms(query) or [query.strip()]:
+        needle = term.lower()
+        pos = lower.find(needle) if needle else -1
+        if pos >= 0:
+            hits.append((pos, len(needle)))
+    if not hits:
+        return text[:width]
+    pos, length = min(hits)
+    if len(lower) != len(text):
+        # İ → i + 結合点など、展開後の一致範囲を元の文字位置に戻す。
+        indices = [i for i, char in enumerate(text) for _ in char.lower()]
+        start = indices[pos]
+        length = indices[pos + length - 1] + 1 - start
+        pos = start
+    if pos + length <= width:
+        return text[:width]
+    body = width - 2  # 前後の … の分
+    start = max(0, pos + length // 2 - body // 2)
+    end = min(len(text), start + body)
+    start = max(0, end - body)  # 末尾に寄ったら余りを前に回す
+    return ("…" if start > 0 else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+def search(query, max_results=MAX_RESULTS, use_vec=False, *, sources=None, projects=None):
+    """検索 (薄いラッパー)。既定は FTS のみ (hook 経路)。use_vec=True でハイブリッド。
+
+    sources / projects を渡すと、候補を取る段階でその書き込み元 / project に絞る。
+    """
     if not DB_PATH.exists():
         return []
     from myak.search import hybrid_search
 
-    return hybrid_search(query, max_results, use_vec=use_vec)
+    return hybrid_search(
+        query, max_results, use_vec=use_vec, sources=sources, projects=projects
+    )
 
 
 def filter_hybrid(results, query):
@@ -131,6 +176,8 @@ def filter_hybrid(results, query):
     return filter_results(results, tokenize_query_terms(query))
 
 
+# 以下 3 つは検索後に絞り込むための旧ヘルパー。検索本体 (search の sources / projects) が候補を
+# 取る段階で絞るようになったので myak 内では使っていない (外部からの利用のために残している)。
 OVERFETCH = 5  # source / project で絞る前に多めに取る倍率
 OVERFETCH_CAP = 200
 
@@ -157,6 +204,7 @@ def format_json(results):
     return json.dumps(
         [
             {
+                "id": r.get("segment_id"),  # `myak context <id>` に渡す参照 ID
                 "timestamp": r.get("full_timestamp") or r["timestamp"],
                 "project": r["project"],
                 "role": r["role"],
@@ -177,7 +225,13 @@ def format_plain(results, query):
     for r in results:
         project = r["project"].split("-")[-1] if r["project"] else "?"
         agent = r.get("agent_source") or "?"
-        lines.append(f"[{r['timestamp']} | {project} | {r['role']} | {agent}]")
+        header = f"[{r['timestamp']} | {project} | {r['role']} | {agent}]"
+        # 参照 ID: `myak context <id>` / MCP `myak_context` で前後の会話を全文で開ける
+        if r.get("segment_id") is not None:
+            header += f" #{r['segment_id']}"
+        if r.get("session_id"):
+            header += f" (session: {r['session_id']})"
+        lines.append(header)
         lines.append(r["content"])
         lines.append("")
     return "\n".join(lines)
@@ -203,7 +257,7 @@ def format_hook(results, query):
     for r in results[:HOOK_MAX_RESULTS]:
         project = r["project"].split("-")[-1] if r["project"] else "?"
         # 改行を畳み、過去メッセージが見出し行などを偽造できないようにする
-        snippet = _flat(r["content"][:HOOK_SNIPPET_CHARS])
+        snippet = _flat(excerpt(r["content"], query, HOOK_SNIPPET_CHARS))
         stamp = _flat(r["timestamp"])
         agent = _flat(r.get("agent_source") or "?")
         lines.append(
@@ -259,13 +313,16 @@ def _hook_output(query, limit):
     return format_hook(results, query)
 
 
+CODEX_SNIPPET_CHARS = 200
+
+
 def format_codex(results, query):
     if not results:
         return ""
     lines = ["## 関連する過去の文脈", ""]
     total_len = 0
     for r in results:
-        entry = f"- [{r['timestamp']}] {r['content'][:200]}"
+        entry = f"- [{r['timestamp']}] {excerpt(r['content'], query, CODEX_SNIPPET_CHARS)}"
         if total_len + len(entry) > MAX_CODEX_CHARS:
             break
         lines.append(entry)
@@ -285,7 +342,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--source", action="append", default=[],
-        help="Only memories written by this agent (repeatable, e.g. claude-code, muse)",
+        help="Only memories written by this agent (repeatable, e.g. claude-code, codex)",
     )
     parser.add_argument(
         "--project", action="append", default=[],
@@ -317,14 +374,13 @@ def main(argv=None):
 
     if args.hybrid is None:
         args.hybrid = not config.vec_disabled()
-    filtered = bool(args.source or args.project)
-    results = search(query, fetch_limit(args.limit, filtered), use_vec=args.hybrid)
-    results = filter_hybrid(results, query)
+    scope = {}  # 絞り込みは指定されたときだけ渡す
     if args.source:
-        results = filter_by_source(results, args.source)
+        scope["sources"] = args.source
     if args.project:
-        results = filter_by_project(results, args.project)
-    results = results[: args.limit]
+        scope["projects"] = args.project
+    results = search(query, args.limit, use_vec=args.hybrid, **scope)
+    results = filter_hybrid(results, query)[: args.limit]
 
     if args.json:
         print(format_json(results))

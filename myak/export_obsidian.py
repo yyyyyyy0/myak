@@ -4,7 +4,7 @@ import argparse
 import re
 import sqlite3
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from myak.config import DB_PATH, OBSIDIAN_VAULT, get_connection, home_parts
@@ -46,9 +46,30 @@ def sanitize_filename(name):
     return re.sub(r'[/\\:*?"<>|]', '', name).strip()
 
 
+def _session_date(started_at):
+    prefix = started_at[:10] if isinstance(started_at, str) else ""
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", prefix):
+        try:
+            return date.fromisoformat(prefix).isoformat()
+        except ValueError:
+            pass
+    return "unknown"
+
+
+def _write_note(sessions_dir, path, content):
+    # ディレクトリを作る前に、既存のリンクも解決して書き込み先を確認する。
+    target = path.resolve()
+    if sessions_dir.resolve() not in target.parents:
+        print("Skipping note outside the sessions directory", file=sys.stderr)
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return True
+
+
 def format_session_note(session, segments, project_name):
     title = extract_title(segments)
-    date = session["started_at"][:10]
+    date = _session_date(session["started_at"])
 
     lines = [
         "---",
@@ -150,14 +171,14 @@ def export(vault_dir, since_days=None, project_filter=None):
             continue
 
         note_content, title = format_session_note(dict(session), segments, project_name)
-        date = session["started_at"][:10]
+        date = _session_date(session["started_at"])
         safe_title = sanitize_filename(title)
-        suffix = session_id[:8]
+        suffix = sanitize_filename(session_id[:8])
         filename = f"{date}-{safe_title}-{suffix}.md"
 
         project_dir = sessions_dir / project_name
-        project_dir.mkdir(parents=True, exist_ok=True)
-        (project_dir / filename).write_text(note_content, encoding="utf-8")
+        if not _write_note(sessions_dir, project_dir / filename, note_content):
+            continue
 
         if project_name not in sessions_by_project:
             sessions_by_project[project_name] = []
@@ -169,8 +190,7 @@ def export(vault_dir, since_days=None, project_filter=None):
         exported += 1
 
     index_content = format_index_note(sessions_by_project)
-    sessions_dir.mkdir(parents=True, exist_ok=True)
-    (sessions_dir / "_index.md").write_text(index_content, encoding="utf-8")
+    _write_note(sessions_dir, sessions_dir / "_index.md", index_content)
 
     conn.close()
     print(f"Exported {exported} sessions to {sessions_dir}/")

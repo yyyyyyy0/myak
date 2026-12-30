@@ -430,3 +430,138 @@ def test_search_unexpected_error_propagates(db_env, monkeypatch):
     monkeypatch.setattr(query, "tokenize_query", boom)
     with pytest.raises(RuntimeError):
         query.search("anything here")
+
+
+# --- 抜粋: 一致箇所が先頭の枠に入らない長い本文は、一致箇所を中心に切り出す (issue #20) ---------
+
+
+class TestExcerpt:
+    def test_unicode_lowercase_expansion_keeps_the_original_match(self):
+        text = "İ" * 600 + "xyz" + "q" * 950
+        snippet = self._excerpt(text, "xyz", 500)
+        assert "xyz" in snippet and len(snippet) <= 500
+
+    def _excerpt(self, text, q, width=40):
+        from myak.query import excerpt
+
+        return excerpt(text, q, width)
+
+    def test_short_text_is_returned_as_is(self):
+        assert self._excerpt("needle in a short text", "needle") == "needle in a short text"
+        assert self._excerpt("x" * 40, "needle") == "x" * 40
+
+    def test_no_match_keeps_the_head(self):
+        text = "a" * 100
+        assert self._excerpt(text, "needle") == text[:40]
+
+    def test_match_inside_the_head_keeps_the_head_unchanged(self):
+        text = "the needle is early " + "z" * 100
+        assert self._excerpt(text, "needle") == text[:40]
+        edge = "y" * 34 + "needle" + "z" * 100  # ちょうど枠の端で終わる
+        assert self._excerpt(edge, "needle") == edge[:40]
+
+    def test_match_cut_by_the_head_boundary_is_recentred(self):
+        text = "y" * 37 + "needle" + "z" * 100
+        out = self._excerpt(text, "needle")
+        assert "needle" in out and out.startswith("…") and out.endswith("…")
+        assert len(out) == 40
+
+    def test_far_match_is_centred_with_ellipses_on_both_cut_sides(self):
+        text = "a" * 300 + "needle" + "b" * 300
+        out = self._excerpt(text, "needle haystack")  # 2 語なので needle はそのままの語で探す
+        assert len(out) == 40 and out[0] == "…" and out[-1] == "…"
+        body = out[1:-1]
+        assert body.index("needle") == 16 and body == "a" * 16 + "needle" + "b" * 16
+
+    def test_match_near_the_end_fills_the_width_from_the_tail(self):
+        text = "a" * 300 + "needle" + "b" * 3
+        out = self._excerpt(text, "needle")
+        assert out == "…" + text[-38:] and len(out) == 39
+
+    def test_match_is_case_insensitive(self):
+        text = "a" * 300 + "NeEdLe" + "b" * 300
+        assert "NeEdLe" in self._excerpt(text, "needle")
+        assert "NeEdLe" in self._excerpt(text, "NEEDLE")
+
+    def test_earliest_matching_term_wins(self):
+        text = "a" * 100 + "second" + "b" * 100 + "first" + "c" * 100
+        out = self._excerpt(text, "first second")
+        assert "second" in out and "first" not in out
+
+    def test_single_long_term_is_located_by_its_fts_chunk(self):
+        # 1 語だけの長いクエリは FTS では 4 字ずつの断片で引く。抜粋も同じ断片で位置を探す
+        text = "あ" * 300 + "データベースの移行" + "い" * 300
+        assert "データベ" in self._excerpt(text, "データベース移行")
+
+    def test_query_without_terms_falls_back_to_the_stripped_query(self):
+        text = "a" * 300 + "ab" + "c" * 300
+        assert "ab" in self._excerpt(text, "  ab  ")
+        assert self._excerpt(text, "   ") == text[:40]
+
+
+LATE = "walrus"
+LONG_CONTENT = "opening chatter " * 60 + f"the {LATE} password rotation plan" + " trailing" * 60
+
+
+class TestLateMatchSnippet:
+    """本文の 501 文字目以降にしか一致が無いヒット。以前は先頭 500 字の抜粋に一致が映らなかった。"""
+
+    def _seed(self, db_env):
+        TestRunHook()._seed(db_env)
+        conn = sqlite3.connect(str(db_env.db_path))
+        conn.execute("INSERT INTO sessions VALUES ('late0001abc', 'x-proj')")
+        conn.execute(
+            "INSERT INTO segments(session_id, role, content, timestamp) VALUES "
+            "('late0001abc', 'assistant', ?, ?)",
+            (LONG_CONTENT, datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+        conn.close()
+
+    def test_search_snippet_contains_the_late_match(self, db_env):
+        from myak.config import MAX_SNIPPET_CHARS
+        from myak.query import search
+
+        assert LONG_CONTENT.index(LATE) > MAX_SNIPPET_CHARS
+        self._seed(db_env)
+        (hit,) = search(f"{LATE} password")
+        assert LATE in hit["content"] and LATE not in LONG_CONTENT[:MAX_SNIPPET_CHARS]
+        assert len(hit["content"]) == MAX_SNIPPET_CHARS
+        assert hit["content"].startswith("…") and hit["content"].endswith("…")
+
+    def test_short_content_and_early_match_are_unchanged(self, db_env):
+        from myak.config import MAX_SNIPPET_CHARS
+        from myak.query import search
+
+        self._seed(db_env)
+        (short,) = search("データベース移行")
+        assert short["content"] == "データベース移行の手順を検討した"
+        (early,) = search("opening chatter")
+        assert early["content"] == LONG_CONTENT[:MAX_SNIPPET_CHARS]
+
+    def test_hook_snippet_contains_the_late_match_within_its_limit(self, db_env):
+        from myak.config import HOOK_SNIPPET_CHARS
+
+        self._seed(db_env)
+        out = run_hook(json.dumps({"prompt": f"{LATE} password"}))
+        context = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        line = next(ln for ln in context.splitlines() if ln.startswith("<past-memory"))
+        snippet = line.split(">", 1)[1].rsplit("</past-memory>", 1)[0]
+        assert LATE in snippet and len(snippet) <= HOOK_SNIPPET_CHARS
+        assert snippet.startswith("…") and snippet.endswith("…")
+
+    def test_hook_snippet_limit_holds_without_a_match(self):
+        from myak.config import HOOK_SNIPPET_CHARS
+
+        r = _make_result(1.0, content="あ" * 500)
+        context = json.loads(format_hook([r], "query"))["hookSpecificOutput"]["additionalContext"]
+        assert "あ" * HOOK_SNIPPET_CHARS + "</past-memory>" in context
+        assert "あ" * (HOOK_SNIPPET_CHARS + 1) not in context
+
+    def test_plain_and_codex_output_show_the_late_match(self, db_env, capsys):
+        self._seed(db_env)
+        query_main([f"{LATE} password", "--no-hybrid"])
+        assert f"the {LATE} password rotation plan" in capsys.readouterr().out
+        query_main([f"{LATE} password", "--no-hybrid", "--codex"])
+        entry = capsys.readouterr().out.splitlines()[-1]
+        assert LATE in entry and len(entry) <= len("- [2026-01-01] ") + 200

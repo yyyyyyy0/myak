@@ -61,6 +61,11 @@ def test_manifest_version_matches_pyproject():
     pyproject = tomllib.loads((REPO / "pyproject.toml").read_text())
     assert manifest["version"] == pyproject["project"]["version"]
     assert manifest["name"] == "myak"
+    lock = tomllib.loads((REPO / "uv.lock").read_text())
+    package = next(item for item in lock["package"] if item["name"] == "myak")
+    assert package["version"] == manifest["version"]
+    for readme in ("README.md", "README.ja.md"):
+        assert f"myak.git@v{manifest['version']}'" in (REPO / readme).read_text()
 
 
 def test_marketplace_lists_plugin():

@@ -1,4 +1,4 @@
-"""myak — persistent memory for Claude Code."""
+"""myak — local persistent memory for AI agents."""
 
 from importlib.metadata import PackageNotFoundError, version
 

@@ -6,7 +6,7 @@ import sys
 from importlib.resources import files
 from pathlib import Path
 
-from myak import config
+from myak import config, context
 
 TEMPLATES_DIR = Path(str(files("myak") / "templates"))
 
@@ -21,10 +21,16 @@ PASSTHROUGH = {
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(prog="myak", description="Persistent memory for Claude Code")
+    parser = argparse.ArgumentParser(
+        prog="myak",
+        description=(
+            "Local persistent memory for AI agents: index session transcripts, "
+            "then search and save over the CLI, MCP or hooks"
+        ),
+    )
     sub = parser.add_subparsers(dest="command", metavar="<command>")
 
-    hook = sub.add_parser("hook", help="Run a Claude Code hook handler (reads JSON on stdin)")
+    hook = sub.add_parser("hook", help="Run an agent hook handler (reads the hook JSON on stdin)")
     hook.add_argument("event", choices=["stop", "session-end", "session-start", "prompt"])
     hook.add_argument(
         "--format", choices=["claude-code", "antigravity"], default="claude-code",
@@ -35,7 +41,21 @@ def build_parser():
         p = sub.add_parser(name, help=helptext, add_help=False)
         p.add_argument("args", nargs=argparse.REMAINDER)
 
-    sv = sub.add_parser("save", help="Save a memory (for local agents such as Muse)")
+    cx = sub.add_parser(
+        "context", help="Show a search hit in full with the conversation around it"
+    )
+    cx.add_argument("segment_id", type=int, help="The #<id> shown by `myak query`")
+    cx.add_argument(
+        "--before", type=int, default=context.DEFAULT_NEIGHBORS, metavar="N",
+        help=f"Earlier segments to include (0-{context.MAX_NEIGHBORS}, default %(default)s)",
+    )
+    cx.add_argument(
+        "--after", type=int, default=context.DEFAULT_NEIGHBORS, metavar="N",
+        help=f"Later segments to include (0-{context.MAX_NEIGHBORS}, default %(default)s)",
+    )
+    cx.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+
+    sv = sub.add_parser("save", help="Save a memory from any agent or script")
     sv.add_argument("text", nargs="*", help="Text to save; read from stdin when '-' or omitted")
     sv.add_argument("--source", help="Name of the writing agent (default: $MYAK_SOURCE or 'cli')")
     sv.add_argument("--role", choices=["user", "assistant"], default="assistant")
@@ -44,9 +64,8 @@ def build_parser():
     mig = sub.add_parser("migrate", help="Migrate the database schema (explicit only)")
     mig.add_argument("--dry-run", action="store_true", help="Print version and counts only")
 
-    cl = sub.add_parser(
-        "clean-legacy", help="Apply noise filters retroactively to legacy (uuid-less) rows"
-    )
+    cleanup_help = "Filter uuid-less legacy rows and remove auto-generated user handoff summaries"
+    cl = sub.add_parser("clean-legacy", help=cleanup_help, description=cleanup_help)
     cl.add_argument("--dry-run", action="store_true", help="Print counts and examples only")
 
     rs = sub.add_parser(
@@ -172,6 +191,24 @@ def cmd_save(args):
     return 0
 
 
+def cmd_context(args):
+    import sqlite3
+
+    try:
+        ctx = context.get_context(args.segment_id, before=args.before, after=args.after)
+    except context.ContextError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    except sqlite3.Error as e:
+        print(f"myak: could not read the database ({type(e).__name__})", file=sys.stderr)
+        return 1
+    if ctx is None:
+        print(f"No segment with id {args.segment_id}", file=sys.stderr)
+        return 1
+    print(context.format_context_json(ctx) if args.json else context.format_context_plain(ctx))
+    return 0
+
+
 def cmd_reindex(full):
     from myak import backfill, state
 
@@ -249,6 +286,8 @@ def main(argv=None):
         except Exception:  # noqa: BLE001
             pass
         return dispatch(args.event, stdin_text, fmt=args.format)
+    if args.command == "context":
+        return cmd_context(args)
     if args.command == "save":
         return cmd_save(args)
     if args.command == "migrate":

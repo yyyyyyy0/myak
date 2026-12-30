@@ -8,6 +8,7 @@ CLAUDE_DIR = Path(os.environ.get("CLAUDE_DIR", Path.home() / ".claude"))
 MEMORY_DIR = Path(os.environ.get("MYAK_DIR", CLAUDE_DIR / "memory"))
 DB_PATH = MEMORY_DIR / "memory.db"
 PROJECTS_DIR = CLAUDE_DIR / "projects"
+CODEX_SESSIONS_DIR = Path(os.environ.get("MYAK_CODEX_DIR", Path.home() / ".codex" / "sessions"))
 
 # Antigravity の transcript 置き場 (brain/<conversation-id>/.system_generated/logs/)
 ANTIGRAVITY_DIR = Path(

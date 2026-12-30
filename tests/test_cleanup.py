@@ -231,3 +231,70 @@ def test_forget_segments_survives_garbage_vec_db(db):
     config.VEC_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     config.VEC_DB_PATH.write_bytes(bytes(range(256)) * 40)
     assert vec.forget_segments(conn, [1]) == 0
+
+
+def test_handoff_cleanup_including_uuid_rows(db, tmp_path, monkeypatch):
+    from myak import vec
+
+    _, conn = db
+    context = " \nContext handoff (full_thread_summary): " + LONG
+    agent = '[T3 Code: the agent in T3 thread "a" sent this message, not the user.] ' + LONG
+    seed(conn, "partial", [
+        ("user", context, "new-1"), ("user", context, None),
+        ("user", LONG + context, "new-2"), ("user", "short", "new-3"),
+    ])
+    seed(conn, "empty", [("user", context, "new-4")])
+    seed(conn, "desktop-2", [("user", context, "new-5"), ("user", agent, None)])
+    removed_ids = {i for (i,) in conn.execute(
+        "SELECT id FROM segments WHERE session_id IN ('partial','empty') AND content IN (?,?)",
+        (context, agent),
+    )}
+    forgotten = []
+    monkeypatch.setattr(vec, "forget_segments", lambda c, ids: forgotten.extend(ids))
+    dry = cleanup.clean_legacy(conn, dry_run=True)
+    assert (dry["deleted"], dry["updated"], dry["backup"]) == (8, 1, None)
+    assert not forgotten and fts(conn, "full_thread_summary") == 5
+    result = cleanup.clean_legacy(conn, backup_dir=tmp_path / "backup")
+    assert (result["deleted"], result["updated"], result["sessions_removed"]) == (8, 1, 2)
+    assert removed_ids <= set(forgotten)
+    backup = sqlite3.connect(result["backup"])
+    assert fts(backup, "full_thread_summary") == 5
+    backup.close()
+    assert fts(conn, "full_thread_summary") == 2
+    assert conn.execute(
+        "SELECT session_id, segment_count FROM sessions "
+        "WHERE session_id IN ('partial','empty','desktop-2') ORDER BY session_id"
+    ).fetchall() == [("desktop-2", 2), ("partial", 2)]
+    assert conn.execute(
+        "SELECT content FROM segments WHERE session_id = 'partial' ORDER BY id"
+    ).fetchall() == [(LONG + context,), ("short",)]
+    assert cleanup.clean_legacy(conn, dry_run=True)["deleted"] == 0
+
+
+def test_clean_legacy_preserves_manual_saves_t3_requests_and_assistant_quotes(db, tmp_path):
+    _, conn = db
+    summary = "Context handoff (full_thread_summary): " + LONG
+    request = '[T3 Code: the agent in T3 thread "a" sent this message, not the user.]\n' + LONG * 4
+    keep = [
+        ("user", summary, "save:123"), ("user", request, "t3"), ("user", request, None),
+        ("assistant", summary, None), ("assistant", summary, "assistant:1"),
+    ]
+    seed(conn, "s", [*keep, ("user", summary, "transcript:1")])
+    assert "save:123" not in {r[4] for r in conn.execute(cleanup._SCAN_SQL)}
+    for dry in (True, False):
+        result = cleanup.clean_legacy(conn, dry_run=dry, backup_dir=tmp_path / "backup")
+        assert (result["deleted"], result["updated"]) == (6, 1)
+    assert conn.execute(
+        "SELECT role, content, uuid FROM segments WHERE session_id = 's' ORDER BY id"
+    ).fetchall() == keep
+    assert conn.execute("SELECT segment_count FROM sessions WHERE session_id = 's'").fetchone() == (
+        len(keep),
+    )
+
+
+def test_clean_legacy_help_covers_both_operations(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["clean-legacy", "--help"])
+    assert exc.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "uuid-less" in help_text and "auto-generated user handoff summaries" in help_text
